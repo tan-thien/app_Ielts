@@ -1,10 +1,23 @@
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 300;
-const MAX_SENSES = 40;
 const REQUEST_TIMEOUT_MS = 7000;
+const AUDIO_REQUEST_TIMEOUT_MS = 4000;
 const TRANSIENT_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 const lookupCache = new Map();
 const translationCache = new Map();
+const pronunciationAudioCache = new Map();
+const commonsAudioCache = new Map();
+const AUDIO_MIME_TYPES = new Set([
+    'audio/mpeg',
+    'audio/ogg',
+    'application/ogg',
+    'audio/opus',
+    'audio/wav',
+    'audio/x-wav',
+    'audio/mp4',
+    'audio/aac',
+    'audio/webm'
+]);
 
 class UpstreamError extends Error {
     constructor(service) {
@@ -52,6 +65,23 @@ const cleanDictionaryText = (value, max = 1000) => {
         .slice(0, max);
 };
 
+const cleanHttpsUrl = (value, max = 500) => {
+    const url = cleanDictionaryText(value, max);
+    if (!url) return '';
+    try {
+        const parsed = new URL(url);
+        return parsed.protocol === 'https:' ? parsed.href : '';
+    } catch {
+        return '';
+    }
+};
+
+const cleanRelatedWords = values => [...new Set(
+    (Array.isArray(values) ? values : [])
+        .map(value => cleanDictionaryText(value, 120))
+        .filter(Boolean)
+)].slice(0, 100);
+
 const getCached = (cache, key) => {
     const item = cache.get(key);
     if (!item) return null;
@@ -73,6 +103,8 @@ const setCached = (cache, key, value) => {
 const clearLookupCaches = () => {
     lookupCache.clear();
     translationCache.clear();
+    pronunciationAudioCache.clear();
+    commonsAudioCache.clear();
 };
 
 const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -120,35 +152,340 @@ const normalizeDictionaryWord = word => clean(word, 120)
     .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}' -]+$/gu, '')
     .toLowerCase();
 
-const uniqueSenses = senses => {
+const getPronunciationRegion = audio => {
+    if (!audio) return '';
+    let pathname;
+    try {
+        pathname = new URL(audio).pathname.toLowerCase();
+    } catch {
+        pathname = String(audio).toLowerCase();
+    }
+    const match = pathname.match(/(?:^|[-_])(uk|us)(?:[-_.]|$)/);
+    return match ? match[1].toUpperCase() : '';
+};
+
+const isAllowedAudioUrl = value => {
+    try {
+        const url = new URL(value);
+        return url.protocol === 'https:'
+            && ['api.dictionaryapi.dev', 'upload.wikimedia.org'].includes(url.hostname);
+    } catch {
+        return false;
+    }
+};
+
+const isAllowedAudioMimeType = value => {
+    const mimeType = clean(value).split(';')[0].toLowerCase();
+    return AUDIO_MIME_TYPES.has(mimeType);
+};
+
+const probeAudioUrl = async value => {
+    if (!isAllowedAudioUrl(value)) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), AUDIO_REQUEST_TIMEOUT_MS);
+    try {
+        const response = await fetch(value, {
+            method: 'HEAD',
+            redirect: 'follow',
+            signal: controller.signal,
+            headers: { Accept: 'audio/*' }
+        });
+        const mimeType = clean(response.headers?.get?.('content-type')).split(';')[0].toLowerCase();
+        if (response.ok && isAllowedAudioMimeType(mimeType)) {
+            return { url: cleanHttpsUrl(response.url || value), mimeType };
+        }
+        if (![405, 501].includes(response.status)) return null;
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+
+    const rangeController = new AbortController();
+    const rangeTimer = setTimeout(() => rangeController.abort(), AUDIO_REQUEST_TIMEOUT_MS);
+    try {
+        const response = await fetch(value, {
+            method: 'GET',
+            redirect: 'follow',
+            signal: rangeController.signal,
+            headers: { Accept: 'audio/*', Range: 'bytes=0-0' }
+        });
+        const mimeType = clean(response.headers?.get?.('content-type')).split(';')[0].toLowerCase();
+        if (response.ok && isAllowedAudioMimeType(mimeType)) {
+            return { url: cleanHttpsUrl(response.url || value), mimeType };
+        }
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(rangeTimer);
+    }
+    return null;
+};
+
+const getCommonsFileReference = sourceUrl => {
+    try {
+        const url = new URL(sourceUrl);
+        if (url.protocol !== 'https:' || url.hostname !== 'commons.wikimedia.org') return null;
+        const pageId = url.searchParams.get('curid');
+        if (pageId && /^\d+$/.test(pageId) && Number(pageId) > 0) {
+            return { pageId };
+        }
+        const titleMatch = url.pathname.match(/^\/wiki\/(?:File|Image):(.+)$/i);
+        if (!titleMatch) return null;
+        const title = decodeURIComponent(titleMatch[1].replace(/_/g, ' ')).trim();
+        return title ? { title: `File:${title}` } : null;
+    } catch {
+        return null;
+    }
+};
+
+const extractCommonsLicense = extmetadata => ({
+    Name: cleanDictionaryText(extmetadata?.LicenseShortName?.value, 100),
+    URL: cleanHttpsUrl(extmetadata?.LicenseUrl?.value)
+});
+
+const extractCommonsAttribution = extmetadata => {
+    const artist = cleanDictionaryText(extmetadata?.Artist?.value, 500);
+    const credit = cleanDictionaryText(extmetadata?.Credit?.value, 500);
+    const required = cleanDictionaryText(extmetadata?.AttributionRequired?.value, 20).toLowerCase() === 'true';
+    const attribution = cleanDictionaryText(extmetadata?.Attribution?.value, 1000);
+    return attribution || [required ? artist : '', credit].filter(Boolean).join(' — ');
+};
+
+const resolveCommonsAudio = async sourceUrl => {
+    const reference = getCommonsFileReference(sourceUrl);
+    if (!reference) return null;
+    const cacheKey = reference.pageId ? `page:${reference.pageId}` : `title:${reference.title.toLowerCase()}`;
+    const cached = getCached(commonsAudioCache, cacheKey);
+    if (cached) return cached.unavailable ? null : { ...cached, license: { ...cached.license } };
+    const cacheResult = result => {
+        if (result !== null) setCached(commonsAudioCache, cacheKey, result || { unavailable: true });
+        return result;
+    };
+
+    const params = new URLSearchParams({
+        action: 'query',
+        prop: 'imageinfo',
+        ...(reference.pageId ? { pageids: reference.pageId } : { titles: reference.title }),
+        iiprop: 'url|mime|mediatype|extmetadata',
+        format: 'json',
+        origin: '*'
+    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), AUDIO_REQUEST_TIMEOUT_MS);
+    let response;
+    try {
+        response = await fetch(`https://commons.wikimedia.org/w/api.php?${params}`, {
+            signal: controller.signal,
+            headers: { Accept: 'application/json' }
+        });
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+    if (!response.ok) return cacheResult(null);
+
+    let body;
+    try {
+        body = await response.json();
+    } catch {
+        return cacheResult(null);
+    }
+    const pages = body?.query?.pages;
+    const page = Array.isArray(pages)
+        ? pages[0]
+        : pages?.[reference.pageId] || Object.values(pages || {})[0];
+    const file = page?.imageinfo?.[0];
+    const mimeType = clean(file?.mime).split(';')[0].toLowerCase();
+    const originalUrl = cleanHttpsUrl(file?.url);
+    if (page?.missing !== undefined || !file || file.mediatype !== 'AUDIO'
+        || !isAllowedAudioMimeType(mimeType) || !isAllowedAudioUrl(originalUrl)) {
+        return cacheResult(null);
+    }
+    return cacheResult({
+        url: originalUrl,
+        mimeType,
+        title: cleanDictionaryText(page.title, 500),
+        license: extractCommonsLicense(file.extmetadata),
+        attribution: extractCommonsAttribution(file.extmetadata)
+    });
+};
+
+const resolvePronunciationAudio = async pronunciation => {
+    const cacheKey = JSON.stringify([pronunciation.Audio, pronunciation.SourceURL]);
+    const cached = getCached(pronunciationAudioCache, cacheKey);
+    const applyAccentMatch = result => {
+        const commonsRegion = result.CommonsRegion;
+        const { CommonsRegion, ...resolvedAudio } = result;
+        return {
+            ...resolvedAudio,
+            ...(pronunciation.Region && commonsRegion && pronunciation.Region !== commonsRegion
+                ? { Region: '' }
+                : {})
+        };
+    };
+    if (cached) return applyAccentMatch(cached);
+
+    const direct = pronunciation.Audio ? await probeAudioUrl(pronunciation.Audio) : null;
+    if (direct) {
+        const result = {
+            ResolvedAudio: direct.url,
+            AudioStatus: 'available',
+            AudioMimeType: direct.mimeType,
+            AudioLicense: { Name: '', URL: '' },
+            AudioAttribution: ''
+        };
+        setCached(pronunciationAudioCache, cacheKey, result);
+        return applyAccentMatch(result);
+    }
+
+    let commons = null;
+    try {
+        commons = await resolveCommonsAudio(pronunciation.SourceURL);
+        if (commons) {
+            const result = {
+                ResolvedAudio: commons.url,
+                AudioStatus: 'available',
+                AudioMimeType: commons.mimeType,
+                AudioLicense: commons.license,
+                AudioAttribution: commons.attribution,
+                CommonsRegion: getPronunciationRegion(commons.title)
+            };
+            setCached(pronunciationAudioCache, cacheKey, result);
+            return applyAccentMatch(result);
+        }
+    } catch {
+        // Audio resolution is optional and must not fail the dictionary lookup.
+    }
+
+    const result = {
+        ResolvedAudio: '',
+        AudioStatus: 'unavailable',
+        AudioMimeType: '',
+        AudioLicense: { Name: '', URL: '' },
+        AudioAttribution: ''
+    };
+    setCached(pronunciationAudioCache, cacheKey, result);
+    return applyAccentMatch(result);
+};
+
+const resolveEntryPronunciations = async groups => mapWithConcurrency(groups, 3, async group => {
+    const pronunciations = await mapWithConcurrency(group.Pronunciations, 3, async pronunciation => ({
+        ...pronunciation,
+        ...await resolvePronunciationAudio(pronunciation)
+    }));
+    const seenAudio = new Set();
+    return {
+        ...group,
+        Pronunciations: pronunciations.map(pronunciation => {
+            if (!pronunciation.ResolvedAudio) return pronunciation;
+            if (!seenAudio.has(pronunciation.ResolvedAudio)) {
+                seenAudio.add(pronunciation.ResolvedAudio);
+                return pronunciation;
+            }
+            return {
+                ...pronunciation,
+                ResolvedAudio: '',
+                AudioStatus: 'unavailable',
+                AudioMimeType: ''
+            };
+        })
+    };
+});
+
+const normalizeEntrySenses = entry => (Array.isArray(entry.meanings) ? entry.meanings : [])
+    .flatMap(meaning => (Array.isArray(meaning.definitions) ? meaning.definitions : [])
+        .map(definition => ({
+            PartOfSpeech: cleanDictionaryText(meaning.partOfSpeech, 80),
+            Meaning: cleanDictionaryText(definition.definition, 5000),
+            Translation: '',
+            Example: cleanDictionaryText(
+                definition.example || definition.examples?.[0]?.text || '',
+                3000
+            ),
+            ExampleTranslation: '',
+            Synonyms: cleanRelatedWords([
+                ...(Array.isArray(meaning.synonyms) ? meaning.synonyms : []),
+                ...(Array.isArray(definition.synonyms) ? definition.synonyms : [])
+            ]),
+            Antonyms: cleanRelatedWords([
+                ...(Array.isArray(meaning.antonyms) ? meaning.antonyms : []),
+                ...(Array.isArray(definition.antonyms) ? definition.antonyms : [])
+            ])
+        }))
+        .filter(sense => sense.Meaning));
+
+const normalizeEntryPronunciations = entry => {
+    const phonetics = Array.isArray(entry.phonetics) ? entry.phonetics : [];
+    const items = phonetics.map(item => {
+        const audio = cleanHttpsUrl(item?.audio);
+        return {
+            Text: cleanDictionaryText(item?.text, 120),
+            Audio: audio,
+            Region: getPronunciationRegion(audio),
+            SourceURL: cleanHttpsUrl(item?.sourceUrl),
+            License: {
+                Name: cleanDictionaryText(item?.license?.name, 100),
+                URL: cleanHttpsUrl(item?.license?.url)
+            }
+        };
+    });
+    const entryPhonetic = cleanDictionaryText(entry.phonetic, 120);
+    if (entryPhonetic && !items.some(item => item.Text === entryPhonetic)) {
+        items.push({
+            Text: entryPhonetic,
+            Audio: '',
+            Region: '',
+            SourceURL: '',
+            License: { Name: '', URL: '' }
+        });
+    }
+
     const seen = new Set();
-    return senses.filter(sense => {
-        const key = `${sense.partOfSpeech.toLowerCase()}|${sense.definition.toLowerCase()}`;
-        if (!sense.definition || seen.has(key)) return false;
+    return items.filter(item => {
+        if (!item.Text && !item.Audio) return false;
+        const key = JSON.stringify([item.Text, item.Audio, item.Region, item.SourceURL, item.License.Name, item.License.URL]);
+        if (seen.has(key)) return false;
         seen.add(key);
         return true;
     });
 };
 
-const flattenDictionaryEntries = entries => {
+const normalizeEntrySources = entry => ({
+    SourceURLs: [...new Set(
+        (Array.isArray(entry.sourceUrls) ? entry.sourceUrls : [])
+            .map(url => cleanHttpsUrl(url))
+            .filter(Boolean)
+    )],
+    Licenses: [...new Map((Array.isArray(entry.license) ? entry.license : [entry.license])
+        .filter(Boolean)
+        .map(license => ({
+            Name: cleanDictionaryText(license?.name, 100),
+            URL: cleanHttpsUrl(license?.url)
+        }))
+        .filter(item => item.Name || item.URL)
+        .map(item => [`${item.Name.toLowerCase()}|${item.URL}`, item])).values()]
+});
+
+const groupDictionaryEntries = entries => {
     const entryList = Array.isArray(entries) ? entries : entries ? [entries] : [];
-    const senses = entryList.flatMap(entry =>
-        (entry.meanings || []).flatMap(meaning =>
-            (meaning.definitions || []).map(definition => ({
-                definition: cleanDictionaryText(definition.definition),
-                example: cleanDictionaryText(
-                    definition.example || definition.examples?.[0]?.text || ''
-                ),
-                partOfSpeech: cleanDictionaryText(meaning.partOfSpeech, 80)
-            }))
-        )
-    );
+    const groups = entryList.map((item, EntryIndex) => {
+        const entry = item && typeof item === 'object' ? item : {};
+        return {
+            EntryIndex,
+            AssociationStatus: 'entry',
+            Pronunciations: normalizeEntryPronunciations(entry),
+            Senses: normalizeEntrySenses(entry),
+            ...normalizeEntrySources(entry)
+        };
+    });
+
     return {
         entry: entryList[0] || {},
-        meanings: uniqueSenses(senses).slice(0, MAX_SENSES),
-        phonetic: entryList.map(entry =>
-            cleanDictionaryText(entry.phonetic || entry.phonetics?.find(item => item.text)?.text || '', 120)
-        ).find(Boolean) || ''
+        groups,
+        meanings: groups.flatMap(group => group.Senses),
+        phonetic: groups.flatMap(group => group.Pronunciations).find(item => item.Text)?.Text || ''
     };
 };
 
@@ -157,16 +494,31 @@ const lookupWiktionary = async word => {
         `https://en.wiktionary.org/api/rest_v1/page/definition/${encodeURIComponent(word)}`
     );
     if (!result.ok || !Array.isArray(result.body?.en)) return null;
-    const meanings = uniqueSenses(result.body.en.flatMap(item =>
+    const senses = result.body.en.flatMap(item =>
         (item.definitions || []).map(definition => ({
-            definition: cleanDictionaryText(definition.definition),
-            example: cleanDictionaryText(
-                definition.examples?.[0]?.text || definition.examples?.[0]?.example || ''
+            PartOfSpeech: cleanDictionaryText(item.partOfSpeech, 80),
+            Meaning: cleanDictionaryText(definition.definition, 5000),
+            Translation: '',
+            Example: cleanDictionaryText(
+                definition.examples?.[0]?.text || definition.examples?.[0]?.example || '',
+                3000
             ),
-            partOfSpeech: cleanDictionaryText(item.partOfSpeech, 80)
+            ExampleTranslation: '',
+            Synonyms: cleanRelatedWords(definition.synonyms),
+            Antonyms: cleanRelatedWords(definition.antonyms)
         }))
-    )).slice(0, MAX_SENSES);
-    return meanings.length ? { meanings } : null;
+    ).filter(sense => sense.Meaning);
+    return senses.length ? {
+        groups: [{
+            EntryIndex: 0,
+            AssociationStatus: 'unavailable',
+            Pronunciations: [],
+            Senses: senses,
+            SourceURLs: [],
+            Licenses: []
+        }],
+        meanings: senses
+    } : null;
 };
 
 const usableTranslation = (value, source) => {
@@ -282,30 +634,34 @@ const lookupWord = async word => {
     let dictionaryFailure = false;
     let dictionaryStatus = 0;
     let entry = {};
-    let meanings = [];
+    let pronunciationGroups = [];
+    let dictionaryProvider = 'DictionaryAPI';
     try {
         const result = await requestJson(
             `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(value)}`
         );
         dictionaryStatus = result.status;
         if (result.ok) {
-            const flattened = flattenDictionaryEntries(result.body);
-            entry = flattened.entry;
-            meanings = flattened.meanings;
-            entry._phonetic = flattened.phonetic;
+            const grouped = groupDictionaryEntries(result.body);
+            entry = grouped.entry && typeof grouped.entry === 'object' ? grouped.entry : {};
+            pronunciationGroups = grouped.groups;
         }
     } catch {
         dictionaryFailure = true;
     }
 
-    if (!meanings.length) {
+    if (!pronunciationGroups.some(group => group.Senses.length)) {
         try {
             const fallback = await lookupWiktionary(value);
-            if (fallback) meanings = fallback.meanings;
+            if (fallback) {
+                pronunciationGroups = fallback.groups;
+                dictionaryProvider = 'Wiktionary REST';
+            }
         } catch {
             dictionaryFailure = true;
         }
     }
+    const meanings = pronunciationGroups.flatMap(group => group.Senses);
     if (!meanings.length) {
         if (dictionaryFailure || TRANSIENT_STATUSES.has(dictionaryStatus)) {
             throw new UpstreamError('Dictionary services');
@@ -315,15 +671,21 @@ const lookupWord = async word => {
         throw notFound;
     }
 
-    const translationTasks = meanings.flatMap((sense, index) => [
-        { id: `sense-${index}-meaning`, field: 'Translation', senseIndex: index, text: sense.definition },
-        ...(sense.example ? [{
-            id: `sense-${index}-example`,
-            field: 'ExampleTranslation',
-            senseIndex: index,
-            text: sense.example
-        }] : [])
-    ]);
+    const translationTasks = pronunciationGroups.flatMap((group, groupIndex) =>
+        group.Senses.flatMap((sense, senseIndex) => {
+            const id = `entry-${groupIndex}-sense-${senseIndex}`;
+            return [
+                { id: `${id}-meaning`, groupIndex, senseIndex, field: 'Translation', text: sense.Meaning },
+                ...(sense.Example ? [{
+                    id: `${id}-example`,
+                    groupIndex,
+                    senseIndex,
+                    field: 'ExampleTranslation',
+                    text: sense.Example
+                }] : [])
+            ];
+        })
+    );
     let translationProviderUnavailable = false;
     const freeTranslations = await mapWithConcurrency(translationTasks, 3, async task => {
         if (translationProviderUnavailable) return '';
@@ -349,19 +711,25 @@ const lookupWord = async word => {
         }
     }
 
-    const senses = meanings.map((sense, index) => ({
-        PartOfSpeech: sense.partOfSpeech,
-        Meaning: sense.definition,
-        Translation: translationsById.get(`sense-${index}-meaning`)
-            || geminiResult.translations.get(`sense-${index}-meaning`)
-            || '',
-        Example: sense.example || '',
-        ExampleTranslation: sense.example
-            ? translationsById.get(`sense-${index}-example`)
-                || geminiResult.translations.get(`sense-${index}-example`)
-                || ''
-            : ''
+    const translatedGroups = pronunciationGroups.map((group, groupIndex) => ({
+        ...group,
+        Senses: group.Senses.map((sense, senseIndex) => {
+            const id = `entry-${groupIndex}-sense-${senseIndex}`;
+            return {
+                ...sense,
+                Translation: translationsById.get(`${id}-meaning`)
+                    || geminiResult.translations.get(`${id}-meaning`)
+                    || '',
+                ExampleTranslation: sense.Example
+                    ? translationsById.get(`${id}-example`)
+                        || geminiResult.translations.get(`${id}-example`)
+                        || ''
+                    : ''
+            };
+        })
     }));
+    const resolvedGroups = await resolveEntryPronunciations(translatedGroups);
+    const senses = resolvedGroups.flatMap(group => group.Senses);
     const missingMeaningTranslations = senses.some(sense => !sense.Translation);
     const missingExampleTranslations = senses.some(sense => sense.Example && !sense.ExampleTranslation);
     const warnings = [];
@@ -379,7 +747,9 @@ const lookupWord = async word => {
         Example: firstSense.Example,
         ExampleTranslation: firstSense.ExampleTranslation,
         Senses: senses,
-        Pronunciation: cleanDictionaryText(entry.phonetic || entry._phonetic || '', 120),
+        Pronunciation: cleanDictionaryText(entry.phonetic || resolvedGroups[0]?.Pronunciations[0]?.Text || '', 120),
+        PronunciationGroups: resolvedGroups,
+        DictionaryProvider: dictionaryProvider,
         Level: '',
         warnings
     };
@@ -390,10 +760,12 @@ const lookupWord = async word => {
 module.exports = {
     clearLookupCaches,
     cleanDictionaryText,
-    flattenDictionaryEntries,
+    groupDictionaryEntries,
     lookupWiktionary,
     lookupWord,
     mapWithConcurrency,
     normalizeDictionaryWord,
-    requestJson
+    requestJson,
+    resolveCommonsAudio,
+    resolvePronunciationAudio
 };

@@ -1,11 +1,19 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const lookup = require('../src/Modules/Vocabulary/vocabulary.lookup');
+const dictionaryService = require('../src/Modules/Vocabulary/dictionary.service');
 
 const response = (body, status = 200) => ({
     ok: status >= 200 && status < 300,
     status,
     json: async () => body
+});
+
+const audioResponse = (url, status, mimeType) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    url,
+    headers: { get: name => name.toLowerCase() === 'content-type' ? mimeType : null }
 });
 
 const setup = (context, fetcher) => {
@@ -60,6 +68,362 @@ test('lookup keeps every dictionary sense and never invents examples', async con
     assert.ok(result.Senses.every(sense => sense.Example === '' && sense.ExampleTranslation === ''));
     assert.equal(result.Example, '');
     assert.equal(result.Pronunciation, '/ˈmaɪl.stoʊn/');
+});
+
+test('lookup keeps each result object, pronunciation, sources, and senses associated', async context => {
+    const entries = [
+        {
+            word: 'content',
+            phonetic: '/kənˈtɛnt/',
+            sourceUrls: ['https://en.wiktionary.org/wiki/content'],
+            license: { name: 'CC BY-SA 4.0', url: 'https://creativecommons.org/licenses/by-sa/4.0' },
+            phonetics: [{
+                text: '/kənˈtɛnt/',
+                audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/content-1-uk.mp3',
+                sourceUrl: 'https://commons.wikimedia.org/wiki/File:content-1.ogg',
+                license: { name: 'BY-SA 4.0', url: 'https://creativecommons.org/licenses/by-sa/4.0' }
+            }],
+            meanings: [{
+                partOfSpeech: 'adjective',
+                synonyms: ['pleased'],
+                antonyms: ['dissatisfied'],
+                definitions: [{ definition: 'Satisfied.', synonyms: ['contented'] }]
+            }]
+        },
+        {
+            word: 'content',
+            sourceUrls: ['https://en.wiktionary.org/wiki/content'],
+            license: { name: 'CC BY-SA 3.0', url: 'https://creativecommons.org/licenses/by-sa/3.0' },
+            phonetics: [
+                {
+                    text: '/ˈkɒn.tɛnt/',
+                    audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/content-2-uk.mp3'
+                },
+                {
+                    text: '/ˈkɑn.tɛnt/',
+                    audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/content-2-us.mp3'
+                }
+            ],
+            meanings: [{
+                partOfSpeech: 'noun',
+                definitions: [
+                    { definition: 'That which is contained.' },
+                    { definition: 'Subject matter.' }
+                ]
+            }]
+        }
+    ];
+    setup(context, async url => {
+        if (String(url).includes('dictionaryapi.dev')) return response(entries);
+        if (String(url).includes('mymemory.translated.net')) {
+            const source = new URL(url).searchParams.get('q');
+            return response({ responseStatus: 200, responseData: { translatedText: `VI ${source}` } });
+        }
+        throw new Error('Unexpected upstream request');
+    });
+
+    const result = await lookup.lookupWord('content');
+    assert.equal(result.Senses.length, 3);
+    assert.equal(result.PronunciationGroups.length, 2);
+    assert.deepEqual(result.PronunciationGroups.map(group => group.Senses.length), [1, 2]);
+    assert.deepEqual(result.PronunciationGroups[0].Pronunciations.map(item => item.Text), ['/kənˈtɛnt/']);
+    assert.deepEqual(result.PronunciationGroups[1].Pronunciations.map(item => item.Text), ['/ˈkɒn.tɛnt/', '/ˈkɑn.tɛnt/']);
+    assert.deepEqual(result.PronunciationGroups[1].Pronunciations.map(item => item.Region), ['UK', 'US']);
+    assert.ok(result.PronunciationGroups.every(group =>
+        group.Pronunciations.every(item => item.Audio.startsWith('https://'))
+    ));
+    assert.equal(result.PronunciationGroups[0].Pronunciations[0].License.Name, 'BY-SA 4.0');
+    assert.deepEqual(result.PronunciationGroups[0].Senses[0].Synonyms, ['pleased', 'contented']);
+    assert.deepEqual(result.PronunciationGroups[0].Senses[0].Antonyms, ['dissatisfied']);
+    assert.deepEqual(result.PronunciationGroups[0].SourceURLs, ['https://en.wiktionary.org/wiki/content']);
+    assert.deepEqual(result.PronunciationGroups.map(group => group.Licenses[0].Name), ['CC BY-SA 4.0', 'CC BY-SA 3.0']);
+});
+
+test('dictionary service retains region-specific pronunciation groups', async context => {
+    setup(context, async url => {
+        if (String(url).includes('dictionaryapi.dev')) {
+            return response([{
+                word: 'read',
+                phonetics: [
+                    { text: '/riːd/', audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/read-uk.mp3' },
+                    { text: '/rɛd/', audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/read-us.mp3' }
+                ],
+                meanings: [{ partOfSpeech: 'verb', definitions: [{ definition: 'To interpret written words.' }] }]
+            }]);
+        }
+        if (String(url).includes('mymemory.translated.net')) {
+            return response({ responseStatus: 200, responseData: { translatedText: 'đọc' } });
+        }
+        throw new Error('Unexpected upstream request');
+    });
+
+    const result = await dictionaryService.lookupWord('read');
+    assert.equal(result.IPAUK, '/riːd/');
+    assert.equal(result.IPAUS, '/rɛd/');
+    assert.match(result.AudioUK, /read-uk\.mp3$/);
+    assert.match(result.AudioUS, /read-us\.mp3$/);
+    assert.equal(result.PronunciationGroups.length, 1);
+    assert.equal(result.PronunciationGroups[0].Senses.length, 1);
+    assert.deepEqual(result.PronunciationGroups[0].Pronunciations.map(item => item.Region), ['UK', 'US']);
+});
+
+test('make resolves a broken DictionaryAPI URL through its Commons curid without changing attribution', async context => {
+    const dictionaryAudio = 'https://api.dictionaryapi.dev/media/pronunciations/en/make-us.mp3';
+    const sourceUrl = 'https://commons.wikimedia.org/w/index.php?curid=9028078';
+    let commonsUrl;
+    setup(context, async (url, options = {}) => {
+        const requestUrl = new URL(String(url));
+        if (requestUrl.hostname === 'api.dictionaryapi.dev' && requestUrl.pathname.includes('/api/v2/')) {
+            return response([{
+                word: 'make',
+                phonetics: [{
+                    text: '/meɪk/',
+                    audio: dictionaryAudio,
+                    sourceUrl,
+                    license: { name: 'Dictionary source license', url: 'https://creativecommons.org/licenses/by/4.0/' }
+                }],
+                meanings: [{ partOfSpeech: 'verb', definitions: [{ definition: 'To create something.' }] }]
+            }]);
+        }
+        if (requestUrl.href === dictionaryAudio) return audioResponse(dictionaryAudio, 404, 'text/html');
+        if (requestUrl.hostname === 'commons.wikimedia.org') {
+            commonsUrl = requestUrl;
+            assert.equal(options.method, undefined);
+            assert.equal(requestUrl.searchParams.get('pageids'), '9028078');
+            assert.equal(requestUrl.searchParams.get('iiprop'), 'url|mime|mediatype|extmetadata');
+            return response({
+                query: {
+                    pages: {
+                        9028078: {
+                            pageid: 9028078,
+                            title: 'File:En-uk-to make.ogg',
+                            imageinfo: [{
+                                url: 'https://upload.wikimedia.org/wikipedia/commons/4/4d/En-uk-to_make.ogg?utm_source=commons.wikimedia.org',
+                                mime: 'application/ogg',
+                                mediatype: 'AUDIO',
+                                extmetadata: {
+                                    LicenseShortName: { value: 'CC BY 3.0 us' },
+                                    LicenseUrl: { value: 'https://creativecommons.org/licenses/by/3.0/us/' },
+                                    Artist: { value: 'Association Shtooka, Judith Franck' },
+                                    AttributionRequired: { value: 'true' }
+                                }
+                            }]
+                        }
+                    }
+                }
+            });
+        }
+        if (requestUrl.hostname === 'api.mymemory.translated.net') {
+            return response({ responseStatus: 200, responseData: { translatedText: 'tạo ra' } });
+        }
+        throw new Error(`Unexpected upstream request: ${url}`);
+    });
+
+    const result = await lookup.lookupWord('make');
+    const pronunciation = result.PronunciationGroups[0].Pronunciations[0];
+    assert.ok(commonsUrl);
+    assert.equal(pronunciation.Audio, dictionaryAudio);
+    assert.equal(pronunciation.SourceURL, sourceUrl);
+    assert.equal(pronunciation.ResolvedAudio, 'https://upload.wikimedia.org/wikipedia/commons/4/4d/En-uk-to_make.ogg?utm_source=commons.wikimedia.org');
+    assert.equal(pronunciation.AudioStatus, 'available');
+    assert.equal(pronunciation.AudioMimeType, 'application/ogg');
+    assert.equal(pronunciation.Text, '/meɪk/');
+    assert.equal(pronunciation.Region, '');
+    assert.deepEqual(pronunciation.License, {
+        Name: 'Dictionary source license',
+        URL: 'https://creativecommons.org/licenses/by/4.0/'
+    });
+    assert.deepEqual(pronunciation.AudioLicense, {
+        Name: 'CC BY 3.0 us',
+        URL: 'https://creativecommons.org/licenses/by/3.0/us/'
+    });
+    assert.equal(pronunciation.AudioAttribution, 'Association Shtooka, Judith Franck');
+});
+
+test('present keeps multiple IPA audio resolutions attached to their own pronunciation', async context => {
+    const audioUK = 'https://api.dictionaryapi.dev/media/pronunciations/en/present-uk.mp3';
+    const audioUS = 'https://api.dictionaryapi.dev/media/pronunciations/en/present-us.mp3';
+    setup(context, async url => {
+        const requestUrl = new URL(String(url));
+        if (requestUrl.hostname === 'api.dictionaryapi.dev' && requestUrl.pathname.includes('/api/v2/')) {
+            return response([{
+                word: 'present',
+                phonetics: [
+                    { text: '/ˈprez.ənt/', audio: audioUK },
+                    { text: '/prɪˈzent/', audio: audioUS, sourceUrl: 'https://commons.wikimedia.org/wiki/File:En-us-present.ogg' }
+                ],
+                meanings: [{ partOfSpeech: 'noun', definitions: [{ definition: 'A gift.' }] }]
+            }]);
+        }
+        if (requestUrl.href === audioUK) return audioResponse(audioUK, 200, 'audio/mpeg');
+        if (requestUrl.href === audioUS) return audioResponse(audioUS, 404, 'text/html');
+        if (requestUrl.hostname === 'commons.wikimedia.org') {
+            assert.equal(requestUrl.searchParams.get('titles'), 'File:En-us-present.ogg');
+            return response({
+                query: {
+                    pages: {
+                        42: {
+                            pageid: 42,
+                            title: 'File:En-us-present.ogg',
+                            imageinfo: [{
+                                url: 'https://upload.wikimedia.org/wikipedia/commons/present.ogg',
+                                mime: 'audio/ogg',
+                                mediatype: 'AUDIO',
+                                extmetadata: {}
+                            }]
+                        }
+                    }
+                }
+            });
+        }
+        if (requestUrl.hostname === 'api.mymemory.translated.net') {
+            return response({ responseStatus: 200, responseData: { translatedText: 'món quà' } });
+        }
+        throw new Error(`Unexpected upstream request: ${url}`);
+    });
+
+    const result = await lookup.lookupWord('present');
+    const pronunciations = result.PronunciationGroups[0].Pronunciations;
+    assert.deepEqual(pronunciations.map(item => item.Text), ['/ˈprez.ənt/', '/prɪˈzent/']);
+    assert.deepEqual(pronunciations.map(item => item.Region), ['UK', 'US']);
+    assert.deepEqual(pronunciations.map(item => item.ResolvedAudio), [
+        audioUK,
+        'https://upload.wikimedia.org/wikipedia/commons/present.ogg'
+    ]);
+    assert.deepEqual(pronunciations.map(item => item.AudioMimeType), ['audio/mpeg', 'audio/ogg']);
+    assert.equal(new Set(pronunciations.map(item => item.ResolvedAudio)).size, 2);
+});
+
+test('broken audio without a Commons source stays unavailable and does not request Commons', async context => {
+    const audio = 'https://api.dictionaryapi.dev/media/pronunciations/en/no-source.mp3';
+    setup(context, async url => {
+        const requestUrl = new URL(String(url));
+        if (requestUrl.hostname === 'api.dictionaryapi.dev' && requestUrl.pathname.includes('/api/v2/')) {
+            return response([{
+                word: 'nosource',
+                phonetics: [{ text: '/ˈnoʊ.sɔːrs/', audio }],
+                meanings: [{ partOfSpeech: 'noun', definitions: [{ definition: 'A test word.' }] }]
+            }]);
+        }
+        if (requestUrl.href === audio) return audioResponse(audio, 404, 'text/html');
+        if (requestUrl.hostname === 'api.mymemory.translated.net') {
+            return response({ responseStatus: 200, responseData: { translatedText: 'từ thử nghiệm' } });
+        }
+        throw new Error(`Unexpected upstream request: ${url}`);
+    });
+
+    const result = await lookup.lookupWord('nosource');
+    const pronunciation = result.PronunciationGroups[0].Pronunciations[0];
+    assert.equal(pronunciation.Audio, audio);
+    assert.equal(pronunciation.SourceURL, '');
+    assert.equal(pronunciation.ResolvedAudio, '');
+    assert.equal(pronunciation.AudioStatus, 'unavailable');
+});
+
+test('Commons missing pages and non-audio files are rejected', async context => {
+    let commonsCalls = 0;
+    setup(context, async url => {
+        const requestUrl = new URL(String(url));
+        if (requestUrl.hostname === 'api.dictionaryapi.dev' && requestUrl.pathname.includes('/api/v2/')) {
+            return response([{
+                word: 'invalidcommons',
+                phonetics: [
+                    { text: '/ɪnˈvæl.ɪd/', audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/missing.mp3', sourceUrl: 'https://commons.wikimedia.org/w/index.php?curid=999999999' },
+                    { text: '/ˈkɒn.tɛnt/', audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/image.mp3', sourceUrl: 'https://commons.wikimedia.org/w/index.php?curid=888888888' }
+                ],
+                meanings: [{ partOfSpeech: 'noun', definitions: [{ definition: 'A test word.' }] }]
+            }]);
+        }
+        if (requestUrl.hostname === 'api.dictionaryapi.dev' && requestUrl.pathname.includes('/media/')) {
+            return audioResponse(requestUrl.href, 404, 'text/html');
+        }
+        if (requestUrl.hostname === 'commons.wikimedia.org') {
+            commonsCalls += 1;
+            const pageId = requestUrl.searchParams.get('pageids');
+            return response({
+                query: {
+                    pages: {
+                        [pageId]: pageId === '999999999'
+                            ? { pageid: Number(pageId), missing: '' }
+                            : {
+                                pageid: Number(pageId),
+                                title: 'File:Not-audio.png',
+                                imageinfo: [{
+                                    url: 'https://upload.wikimedia.org/wikipedia/commons/not-audio.png',
+                                    mime: 'image/png',
+                                    mediatype: 'BITMAP'
+                                }]
+                            }
+                    }
+                }
+            });
+        }
+        if (requestUrl.hostname === 'api.mymemory.translated.net') {
+            return response({ responseStatus: 200, responseData: { translatedText: 'từ thử nghiệm' } });
+        }
+        throw new Error(`Unexpected upstream request: ${url}`);
+    });
+
+    const result = await lookup.lookupWord('invalidcommons');
+    assert.equal(commonsCalls, 2);
+    assert.deepEqual(result.PronunciationGroups[0].Pronunciations.map(item => item.AudioStatus), ['unavailable', 'unavailable']);
+    assert.deepEqual(result.PronunciationGroups[0].Pronunciations.map(item => item.ResolvedAudio), ['', '']);
+});
+
+test('Commons resolution is cached per pronunciation and leaves unknown accents unlabelled', async context => {
+    const sourceUrl = 'https://commons.wikimedia.org/wiki/File:En-uk-unknown.ogg';
+    let commonsCalls = 0;
+    setup(context, async url => {
+        const requestUrl = new URL(String(url));
+        if (requestUrl.hostname === 'commons.wikimedia.org') {
+            commonsCalls += 1;
+            assert.equal(requestUrl.searchParams.get('titles'), 'File:En-uk-unknown.ogg');
+            return response({
+                query: {
+                    pages: {
+                        77: {
+                            pageid: 77,
+                            title: 'File:En-uk-unknown.ogg',
+                            imageinfo: [{
+                                url: 'https://upload.wikimedia.org/wikipedia/commons/unknown.ogg',
+                                mime: 'audio/ogg',
+                                mediatype: 'AUDIO'
+                            }]
+                        }
+                    }
+                }
+            });
+        }
+        if (requestUrl.href === 'https://api.dictionaryapi.dev/media/pronunciations/en/unknown.mp3') {
+            return audioResponse(requestUrl.href, 404, 'text/html');
+        }
+        throw new Error(`Unexpected upstream request: ${url}`);
+    });
+
+    const pronunciation = {
+        Text: '/əˈnəʊn/',
+        Audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/unknown.mp3',
+        Region: '',
+        SourceURL: sourceUrl
+    };
+    const first = await lookup.resolvePronunciationAudio(pronunciation);
+    const second = await lookup.resolvePronunciationAudio(pronunciation);
+    assert.equal(commonsCalls, 1);
+    assert.equal(first.ResolvedAudio, 'https://upload.wikimedia.org/wikipedia/commons/unknown.ogg');
+    assert.equal(second.ResolvedAudio, first.ResolvedAudio);
+    assert.equal(first.Region, undefined);
+});
+
+test('entry grouping does not truncate long meaning lists or infer absent pronunciations', () => {
+    const definitions = Array.from({ length: 45 }, (_, index) => ({ definition: `Meaning ${index + 1}.` }));
+    const [group] = lookup.groupDictionaryEntries([{
+        word: 'longword',
+        meanings: [{ partOfSpeech: 'noun', definitions }]
+    }]).groups;
+
+    assert.equal(group.Senses.length, 45);
+    assert.equal(group.Pronunciations.length, 0);
+    assert.deepEqual(group.Senses.map(sense => sense.Meaning), definitions.map(item => item.definition));
 });
 
 test('lookup uses Wiktionary after a network failure and cleans its HTML', async context => {
@@ -137,7 +501,7 @@ test('Gemini translation fallback accepts only returned sense identifiers', asyn
             return response({
                 candidates: [{
                     content: {
-                        parts: [{ text: JSON.stringify({ translations: [{ id: 'sense-0-meaning', translation: 'nghĩa thứ nhất' }] }) }]
+                        parts: [{ text: JSON.stringify({ translations: [{ id: 'entry-0-sense-0-meaning', translation: 'nghĩa thứ nhất' }] }) }]
                     }
                 }]
             });
