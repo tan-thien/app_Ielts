@@ -18,7 +18,19 @@ const lookupWord = async word => {
     const pronunciations = (result.PronunciationGroups || []).flatMap(group => group.Pronunciations);
     const ukPronunciation = pronunciations.find(item => item.Region === 'UK');
     const usPronunciation = pronunciations.find(item => item.Region === 'US');
-    const provider = result.DictionaryProvider === 'Wiktionary REST' ? providers.wiktionary : providers.dictionaryapi;
+    const provider = Object.values(providers).find(item => item.name === result.DictionaryProvider);
+    if (!provider) {
+        const error = new Error('Dictionary provider could not be determined');
+        error.statusCode = 502;
+        throw error;
+    }
+    const hasMeanings = result.Senses?.length > 0
+        && result.Senses.every(sense => Boolean(sense.Meaning?.trim()));
+    const hasTranslations = hasMeanings && result.Senses.every(sense => Boolean(sense.Translation?.trim()));
+    const hasPronunciation = pronunciations.some(item => Boolean(item.Text?.trim()));
+    const hasPlayableAudio = pronunciations.some(item =>
+        item.AudioStatus === 'available' && Boolean(item.ResolvedAudio)
+    );
     return {
         ...result,
         Source: {
@@ -31,7 +43,9 @@ const lookupWord = async word => {
         IPAUS: usPronunciation?.Text || result.Pronunciation || '',
         AudioUK: ukPronunciation?.Audio || '',
         AudioUS: usPronunciation?.Audio || '',
-        DictionaryStatus: result.Senses?.some(sense => !sense.Meaning) ? 'partial' : 'verified'
+        DictionaryStatus: hasMeanings && hasTranslations && hasPronunciation && hasPlayableAudio
+            ? 'verified'
+            : 'partial'
     };
 };
 
