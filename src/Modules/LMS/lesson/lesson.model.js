@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const { getDB_LMS } = require('../../../config/db_Account');
 
+
 const lessonSchema = new mongoose.Schema({
     Name: { type: String, required: true },
     Description: { type: String, required: true },
@@ -19,4 +20,7 @@ const lessonSchema = new mongoose.Schema({
 },
     { timestamps: true });
 
-module.exports = () => { return getDB_LMS().model('Lesson', lessonSchema); };
+module.exports = () => {
+    const db = getDB_LMS();
+    return db.models.Lesson || db.model('Lesson', lessonSchema);
+};

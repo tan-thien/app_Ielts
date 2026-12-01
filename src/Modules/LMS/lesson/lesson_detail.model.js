@@ -3,19 +3,20 @@ const { getDB_LMS } = require('../../../config/db_Account');
 
 const lessonDetailSchema = new mongoose.Schema({
     LessonID: { type: mongoose.Schema.Types.ObjectId, ref: 'Lesson', required: true },
-    Title: { type: String, required: true },
-    Content: { type: String, required: true },
+
+    Content: { type: String, default: "" },
     Type: {
         type: String,
         enum: ["Text", "Video", "Audio", "PDF", "Image", "Quiz"],
         required: true
     },
     FileUrl: { type: String, default: "" },
-    Thumbnail: { type: String, default: "" },
-    Oder: { type: Number, default: 1 },
-    Duration: { type: Number, default: 0 }, // Duration in seconds
     Status: { type: Boolean, default: true },
-},
-    { timestamps: true });
+    Order: { type: Number, required: true, min: 1, default: 1 },
+}, { timestamps: true });
 
-module.exports = () => { return getDB_LMS().model('LessonDetail', lessonDetailSchema); };
+lessonDetailSchema.index({ LessonID: 1, Order: 1 });
+module.exports = () => {
+    const db = getDB_LMS();
+    return db.models.LessonDetail || db.model('LessonDetail', lessonDetailSchema);
+};

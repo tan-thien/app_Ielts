@@ -4,7 +4,7 @@
   "description": "A Node.js application for IELTS preparation.",
   "main": "src/server.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test test/ai.service.test.js test/progress-analytics.service.test.js test/mistake-notebook.service.test.js test/speaking-conversation.service.test.js test/assignment.practice-center.test.js test/vocabulary.study.test.js test/vocabulary.lookup.test.js test/db.connections.test.js",
     "start": "node src/server.js",
     "dev": "nodemon src/server.js"
   },
@@ -13,10 +13,12 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "@google/genai": "^2.30.0",
     "bcrypt": "^6.0.0",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
+    "google-auth-library": "^11.3.1",
     "jsonwebtoken": "^9.0.3",
     "mongodb": "^7.2.0",
     "mongoose": "^9.6.0",
