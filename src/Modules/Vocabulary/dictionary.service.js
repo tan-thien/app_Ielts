@@ -15,18 +15,22 @@ const providers = {
 
 const lookupWord = async word => {
     const result = await lookup.lookupWord(word);
+    const pronunciations = (result.PronunciationGroups || []).flatMap(group => group.Pronunciations);
+    const ukPronunciation = pronunciations.find(item => item.Region === 'UK');
+    const usPronunciation = pronunciations.find(item => item.Region === 'US');
+    const provider = result.DictionaryProvider === 'Wiktionary REST' ? providers.wiktionary : providers.dictionaryapi;
     return {
         ...result,
         Source: {
-            Provider: result.Senses?.length ? providers.dictionaryapi.name : providers.wiktionary.name,
-            URL: providers.dictionaryapi.url,
-            License: providers.dictionaryapi.license,
+            Provider: provider.name,
+            URL: provider.url,
+            License: provider.license,
             Attribution: 'Content normalized by the IELTS Vocabulary system'
         },
-        IPAUK: result.Pronunciation || '',
-        IPAUS: result.Pronunciation || '',
-        AudioUK: '',
-        AudioUS: '',
+        IPAUK: ukPronunciation?.Text || result.Pronunciation || '',
+        IPAUS: usPronunciation?.Text || result.Pronunciation || '',
+        AudioUK: ukPronunciation?.Audio || '',
+        AudioUS: usPronunciation?.Audio || '',
         DictionaryStatus: result.Senses?.some(sense => !sense.Meaning) ? 'partial' : 'verified'
     };
 };
