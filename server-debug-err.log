@@ -1,0 +1,6 @@
+(node:27144) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized and prone to errors that have security implications. Use the WHATWG URL API instead. CVEs are not issued for `url.parse()` vulnerabilities.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+[AI] Gemini upstream timeout { status: 504, model: 'gemini-flash-latest', timeoutMs: 90000 }
+[AI] Evaluation request failed { status: 504, message: 'Gemini request timed out' }
+[AI] Gemini upstream timeout { status: 504, model: 'gemini-flash-latest', timeoutMs: 90000 }
+[AI] Evaluation request failed { status: 504, message: 'Gemini request timed out' }

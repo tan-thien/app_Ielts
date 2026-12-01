@@ -1,0 +1,5 @@
+◇ injected env (19) from .env // tip: ⌘ enable debugging { debug: true }
+◇ injected env (0) from .env // tip: ⌘ custom filepath { path: '/custom/path/.env' }
+Server is running on port localhost:3000
+MongoDB connected
+MongoDB LMS connected

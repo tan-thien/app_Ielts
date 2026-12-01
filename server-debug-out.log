@@ -1,0 +1,5 @@
+◇ injected env (20) from .env // tip: ⌘ multiple files { path: ['.env.local', '.env'] }
+◇ injected env (0) from .env // tip: ⌘ override existing { override: true }
+Server is running on port localhost:3000
+MongoDB LMS connected
+MongoDB connected
