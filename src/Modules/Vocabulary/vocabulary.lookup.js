@@ -20,10 +20,11 @@ const AUDIO_MIME_TYPES = new Set([
 ]);
 
 class UpstreamError extends Error {
-    constructor(service) {
+    constructor(service, code = 'upstream_error') {
         super(`${service} is temporarily unavailable. Please try again.`);
         this.name = 'UpstreamError';
         this.statusCode = 503;
+        this.code = code;
     }
 }
 
@@ -109,11 +110,37 @@ const clearLookupCaches = () => {
 
 const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
-const requestJson = async (url, { method = 'GET', body, headers = {}, timeoutMs = REQUEST_TIMEOUT_MS, retries = 1 } = {}) => {
-    let lastFailure;
+const logDictionaryLookup = (event, details) => {
+    console.info(`[Vocabulary lookup] ${JSON.stringify({ event, ...details })}`);
+};
+
+const requestJson = async (url, {
+    method = 'GET',
+    body,
+    headers = {},
+    timeoutMs = REQUEST_TIMEOUT_MS,
+    retries = 1,
+    diagnostics
+} = {}) => {
+    const startedAt = Date.now();
+    const statuses = [];
+    let failureCode = '';
+    const logRequest = (status, attempts, errorCode = failureCode) => {
+        if (!diagnostics) return;
+        logDictionaryLookup('upstream_request', {
+            ...diagnostics,
+            httpStatus: status,
+            requestDurationMs: Date.now() - startedAt,
+            retryCount: attempts - 1,
+            statusHistory: statuses,
+            errorCode
+        });
+    };
+
     for (let attempt = 0; attempt <= retries; attempt += 1) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
+        let retry = false;
         try {
             const response = await fetch(url, {
                 method,
@@ -121,29 +148,46 @@ const requestJson = async (url, { method = 'GET', body, headers = {}, timeoutMs 
                 headers: { Accept: 'application/json', ...headers },
                 ...(body === undefined ? {} : { body: JSON.stringify(body) })
             });
+            statuses.push(response.status);
             if (!response.ok) {
+                failureCode = `http_${response.status}`;
                 if (TRANSIENT_STATUSES.has(response.status) && attempt < retries) {
-                    await wait(200 * (attempt + 1));
-                    continue;
+                    retry = true;
+                } else {
+                    logRequest(response.status, attempt + 1);
+                    return { ok: false, status: response.status, body: null };
                 }
-                return { ok: false, status: response.status, body: null };
-            }
-            try {
-                return { ok: true, status: response.status, body: await response.json() };
-            } catch (error) {
-                lastFailure = error;
-                if (attempt === retries) throw new UpstreamError('Dictionary provider');
+            } else {
+                try {
+                    const responseBody = await response.json();
+                    logRequest(response.status, attempt + 1);
+                    return { ok: true, status: response.status, body: responseBody };
+                } catch (error) {
+                    failureCode = error?.name === 'AbortError' ? 'timeout' : 'invalid_json';
+                    if (attempt === retries) {
+                        logRequest(response.status, attempt + 1, failureCode);
+                        throw new UpstreamError('Dictionary provider', failureCode);
+                    }
+                    retry = true;
+                }
             }
         } catch (error) {
             if (error instanceof UpstreamError) throw error;
-            lastFailure = error;
-            if (attempt === retries) throw new UpstreamError('Dictionary provider');
+            failureCode = error?.name === 'AbortError'
+                ? 'timeout'
+                : clean(error?.code || error?.name || 'request_error', 80);
+            if (attempt === retries) {
+                logRequest(statuses[statuses.length - 1] ?? null, attempt + 1, failureCode);
+                throw new UpstreamError('Dictionary provider', failureCode);
+            }
+            retry = true;
         } finally {
             clearTimeout(timer);
         }
-        await wait(200 * (attempt + 1));
+        if (retry) await wait(200 * (attempt + 1));
     }
-    throw new UpstreamError(lastFailure?.service || 'Dictionary provider');
+    logRequest(statuses[statuses.length - 1] ?? null, retries + 1, failureCode || 'request_error');
+    throw new UpstreamError('Dictionary provider', failureCode || 'request_error');
 };
 
 const normalizeDictionaryWord = word => clean(word, 120)
@@ -395,26 +439,33 @@ const resolveEntryPronunciations = async groups => mapWithConcurrency(groups, 3,
 });
 
 const normalizeEntrySenses = entry => (Array.isArray(entry.meanings) ? entry.meanings : [])
-    .flatMap(meaning => (Array.isArray(meaning.definitions) ? meaning.definitions : [])
-        .map(definition => ({
-            PartOfSpeech: cleanDictionaryText(meaning.partOfSpeech, 80),
-            Meaning: cleanDictionaryText(definition.definition, 5000),
-            Translation: '',
-            Example: cleanDictionaryText(
-                definition.example || definition.examples?.[0]?.text || '',
-                3000
-            ),
-            ExampleTranslation: '',
-            Synonyms: cleanRelatedWords([
-                ...(Array.isArray(meaning.synonyms) ? meaning.synonyms : []),
-                ...(Array.isArray(definition.synonyms) ? definition.synonyms : [])
-            ]),
-            Antonyms: cleanRelatedWords([
-                ...(Array.isArray(meaning.antonyms) ? meaning.antonyms : []),
-                ...(Array.isArray(definition.antonyms) ? definition.antonyms : [])
-            ])
-        }))
-        .filter(sense => sense.Meaning));
+    .flatMap(meaning => {
+        if (!meaning || typeof meaning !== 'object' || !Array.isArray(meaning.definitions)) return [];
+        return meaning.definitions
+            .filter(definition => definition && typeof definition === 'object')
+            .map(definition => ({
+                PartOfSpeech: cleanDictionaryText(meaning.partOfSpeech, 80),
+                Meaning: typeof definition.definition === 'string'
+                    ? cleanDictionaryText(definition.definition, 5000)
+                    : '',
+                Translation: '',
+                Example: cleanDictionaryText(
+                    (typeof definition.example === 'string' ? definition.example : '')
+                        || (typeof definition.examples?.[0]?.text === 'string' ? definition.examples[0].text : ''),
+                    3000
+                ),
+                ExampleTranslation: '',
+                Synonyms: cleanRelatedWords([
+                    ...(Array.isArray(meaning.synonyms) ? meaning.synonyms : []),
+                    ...(Array.isArray(definition.synonyms) ? definition.synonyms : [])
+                ]),
+                Antonyms: cleanRelatedWords([
+                    ...(Array.isArray(meaning.antonyms) ? meaning.antonyms : []),
+                    ...(Array.isArray(definition.antonyms) ? definition.antonyms : [])
+                ])
+            }))
+            .filter(sense => sense.Meaning);
+    });
 
 const normalizeEntryPronunciations = entry => {
     const phonetics = Array.isArray(entry.phonetics) ? entry.phonetics : [];
@@ -491,13 +542,24 @@ const groupDictionaryEntries = entries => {
 
 const lookupWiktionary = async word => {
     const result = await requestJson(
-        `https://en.wiktionary.org/api/rest_v1/page/definition/${encodeURIComponent(word)}`
+        `https://en.wiktionary.org/api/rest_v1/page/definition/${encodeURIComponent(word)}`,
+        { diagnostics: { word: normalizeDictionaryWord(word), provider: 'Wiktionary REST' } }
     );
-    if (!result.ok || !Array.isArray(result.body?.en)) return null;
+    if (!result.ok) {
+        if (TRANSIENT_STATUSES.has(result.status)) {
+            throw new UpstreamError('Wiktionary provider', `http_${result.status}`);
+        }
+        return null;
+    }
+    if (!Array.isArray(result.body?.en)) return null;
     const senses = result.body.en.flatMap(item =>
-        (item.definitions || []).map(definition => ({
-            PartOfSpeech: cleanDictionaryText(item.partOfSpeech, 80),
-            Meaning: cleanDictionaryText(definition.definition, 5000),
+        (Array.isArray(item?.definitions) ? item.definitions : [])
+            .filter(definition => definition && typeof definition === 'object')
+            .map(definition => ({
+            PartOfSpeech: cleanDictionaryText(item?.partOfSpeech, 80),
+            Meaning: typeof definition.definition === 'string'
+                ? cleanDictionaryText(definition.definition, 5000)
+                : '',
             Translation: '',
             Example: cleanDictionaryText(
                 definition.examples?.[0]?.text || definition.examples?.[0]?.example || '',
@@ -506,7 +568,7 @@ const lookupWiktionary = async word => {
             ExampleTranslation: '',
             Synonyms: cleanRelatedWords(definition.synonyms),
             Antonyms: cleanRelatedWords(definition.antonyms)
-        }))
+            }))
     ).filter(sense => sense.Meaning);
     return senses.length ? {
         groups: [{
@@ -629,40 +691,84 @@ const lookupWord = async word => {
         throw error;
     }
     const cached = getCached(lookupCache, value);
-    if (cached) return structuredClone(cached);
+    if (cached?.DictionaryProvider === 'DictionaryAPI') {
+        logDictionaryLookup('cache_hit', { word: value, provider: cached.DictionaryProvider });
+        return structuredClone(cached);
+    }
+    if (cached) lookupCache.delete(value);
 
     let dictionaryFailure = false;
     let dictionaryStatus = 0;
+    let dictionaryFailureReason = '';
     let entry = {};
     let pronunciationGroups = [];
-    let dictionaryProvider = 'DictionaryAPI';
+    let dictionaryProvider = '';
+    logDictionaryLookup('provider_called', { word: value, provider: 'DictionaryAPI' });
     try {
         const result = await requestJson(
-            `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(value)}`
+            `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(value)}`,
+            { diagnostics: { word: value, provider: 'DictionaryAPI' } }
         );
         dictionaryStatus = result.status;
         if (result.ok) {
-            const grouped = groupDictionaryEntries(result.body);
-            entry = grouped.entry && typeof grouped.entry === 'object' ? grouped.entry : {};
-            pronunciationGroups = grouped.groups;
+            const validResponseShape = Array.isArray(result.body)
+                || (result.body !== null && typeof result.body === 'object');
+            if (!validResponseShape) {
+                dictionaryFailureReason = 'invalid_response_shape';
+            } else {
+                const grouped = groupDictionaryEntries(result.body);
+                if (grouped.meanings.length) {
+                    entry = grouped.entry && typeof grouped.entry === 'object' ? grouped.entry : {};
+                    pronunciationGroups = grouped.groups;
+                    dictionaryProvider = 'DictionaryAPI';
+                } else {
+                    dictionaryFailureReason = 'no_valid_senses';
+                }
+            }
+        } else {
+            dictionaryFailureReason = `http_${result.status}`;
         }
-    } catch {
+    } catch (error) {
         dictionaryFailure = true;
+        dictionaryFailureReason = error.code || 'request_error';
     }
 
-    if (!pronunciationGroups.some(group => group.Senses.length)) {
+    if (!dictionaryProvider) {
+        logDictionaryLookup('fallback', {
+            word: value,
+            from: 'DictionaryAPI',
+            to: 'Wiktionary REST',
+            reason: dictionaryFailureReason || 'no_valid_senses'
+        });
         try {
             const fallback = await lookupWiktionary(value);
-            if (fallback) {
+            if (fallback?.meanings?.length) {
                 pronunciationGroups = fallback.groups;
                 dictionaryProvider = 'Wiktionary REST';
             }
-        } catch {
+            logDictionaryLookup('fallback_result', {
+                word: value,
+                provider: fallback?.meanings?.length ? 'Wiktionary REST' : null,
+                success: Boolean(fallback?.meanings?.length),
+                reason: fallback?.meanings?.length ? '' : 'no_valid_senses'
+            });
+        } catch (error) {
             dictionaryFailure = true;
+            logDictionaryLookup('fallback_error', {
+                word: value,
+                provider: 'Wiktionary REST',
+                errorCode: error.code || 'request_error'
+            });
         }
     }
     const meanings = pronunciationGroups.flatMap(group => group.Senses);
     if (!meanings.length) {
+        logDictionaryLookup('provider_final', {
+            word: value,
+            provider: null,
+            dictionaryFailureReason,
+            dictionaryStatus
+        });
         if (dictionaryFailure || TRANSIENT_STATUSES.has(dictionaryStatus)) {
             throw new UpstreamError('Dictionary services');
         }
@@ -753,7 +859,13 @@ const lookupWord = async word => {
         Level: '',
         warnings
     };
-    setCached(lookupCache, value, result);
+    logDictionaryLookup('provider_final', {
+        word: value,
+        provider: dictionaryProvider,
+        senseCount: senses.length,
+        pronunciationCount: resolvedGroups.reduce((count, group) => count + group.Pronunciations.length, 0)
+    });
+    if (dictionaryProvider === 'DictionaryAPI') setCached(lookupCache, value, result);
     return structuredClone(result);
 };
 
