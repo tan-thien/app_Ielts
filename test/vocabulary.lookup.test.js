@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const lookup = require('../src/Modules/Vocabulary/vocabulary.lookup');
 const dictionaryService = require('../src/Modules/Vocabulary/dictionary.service');
+const diagnosticsService = require('../src/Modules/Vocabulary/vocabulary.diagnostics.service');
 
 const response = (body, status = 200) => ({
     ok: status >= 200 && status < 300,
@@ -796,6 +797,75 @@ test('provider request diagnostics include safe status and retry metadata', asyn
     assert.equal(diagnostic.retryCount, 1);
     assert.equal(diagnostic.errorCode, 'http_503');
     assert.equal(logs.join(' ').includes('private-path'), false);
+});
+
+test('upstream diagnostics checks outbound IP and compares default and explicit headers', async context => {
+    const requests = [];
+    setup(context, async (url, options = {}) => {
+        requests.push({ url: String(url), options });
+        if (String(url) === 'https://api.ipify.org?format=json') {
+            return new Response(JSON.stringify({ ip: '74.220.48.42' }), {
+                status: 200,
+                headers: { 'content-type': 'application/json', server: 'ipify' }
+            });
+        }
+        if (!options.headers) {
+            return new Response('default response', {
+                status: 403,
+                headers: {
+                    'content-type': 'text/plain',
+                    server: 'cloudflare',
+                    'set-cookie': 'session=secret'
+                }
+            });
+        }
+        return new Response('custom response '.repeat(200), {
+            status: 403,
+            headers: { 'content-type': 'text/plain', server: 'cloudflare' }
+        });
+    });
+
+    const result = await diagnosticsService.diagnoseDictionaryUpstream();
+
+    assert.deepEqual(requests.map(request => request.url), [
+        'https://api.ipify.org?format=json',
+        'https://api.dictionaryapi.dev/api/v2/entries/en/make',
+        'https://api.dictionaryapi.dev/api/v2/entries/en/make'
+    ]);
+    assert.equal(requests[1].options.headers, undefined);
+    assert.deepEqual(requests[2].options.headers, {
+        Accept: 'application/json',
+        'User-Agent': 'IELTS-Vocabulary-App/1.0'
+    });
+    assert.equal(result.outboundIp, '74.220.48.42');
+    assert.equal(result.outboundIpError, null);
+    assert.equal(result.dictionaryDefaultHeaders.status, 403);
+    assert.equal(result.dictionaryDefaultHeaders.headers.server, 'cloudflare');
+    assert.equal(result.dictionaryDefaultHeaders.headers['set-cookie'], '[redacted]');
+    assert.equal(result.dictionaryDefaultHeaders.body, 'default response');
+    assert.equal(result.dictionaryCustomHeaders.status, 403);
+    assert.equal(result.dictionaryCustomHeaders.body.length, 2000);
+    assert.equal(result.dictionaryCustomHeaders.bodyTruncated, true);
+    assert.equal(result.dictionaryCustomHeaders.durationMs >= 0, true);
+    assert.equal(result.dictionaryCustomHeaders.networkError, null);
+});
+
+test('upstream diagnostics reports network errors without suppressing later probes', async context => {
+    setup(context, async url => {
+        if (String(url) === 'https://api.ipify.org?format=json') {
+            throw Object.assign(new Error('fetch failed'), { cause: { code: 'ECONNRESET' } });
+        }
+        return new Response('dictionary response', { status: 200 });
+    });
+
+    const result = await diagnosticsService.diagnoseDictionaryUpstream();
+
+    assert.equal(result.outboundIp, null);
+    assert.equal(result.outboundIpError, 'ECONNRESET');
+    assert.equal(result.ipify.status, null);
+    assert.equal(result.ipify.networkError.code, 'ECONNRESET');
+    assert.equal(result.dictionaryDefaultHeaders.status, 200);
+    assert.equal(result.dictionaryCustomHeaders.status, 200);
 });
 
 test('parallel work respects its configured concurrency limit', async () => {

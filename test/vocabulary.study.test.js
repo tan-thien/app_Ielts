@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const express = require('express');
 const { createServer } = require('node:http');
+const jwt = require('jsonwebtoken');
 const study = require('../src/Modules/Vocabulary/vocabulary.study.service');
 
 test('flashcard word IDs are validated and deduplicated', () => {
@@ -37,6 +38,8 @@ test('pagination clamps invalid and oversized page values', () => {
 });
 
 test('flashcard and review endpoints reject unauthenticated requests', async () => {
+    const previousJwtSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = 'test-only-jwt-secret';
     const app = express();
     app.use('/vocabulary', require('../src/Modules/Vocabulary/vocabulary.routes'));
     const server = createServer(app);
@@ -47,13 +50,22 @@ test('flashcard and review endpoints reject unauthenticated requests', async () 
             ['/vocabulary/flashcards', 'GET'],
             ['/vocabulary/review', 'GET'],
             ['/vocabulary/review/history', 'GET'],
+            ['/vocabulary/admin/diagnostics/dictionary-upstream', 'GET'],
             ['/vocabulary/review/64b64c2f4d8c6b7a3d12f001', 'POST']
         ]) {
             const response = await fetch(`http://127.0.0.1:${port}${path}`, { method });
             assert.equal(response.status, 401, `${method} ${path} should require a JWT`);
         }
+        const userToken = jwt.sign({ userId: 'test-user', role: 'user' }, process.env.JWT_SECRET);
+        const forbidden = await fetch(
+            `http://127.0.0.1:${port}/vocabulary/admin/diagnostics/dictionary-upstream`,
+            { headers: { Authorization: `Bearer ${userToken}` } }
+        );
+        assert.equal(forbidden.status, 403);
     } finally {
         await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+        if (previousJwtSecret === undefined) delete process.env.JWT_SECRET;
+        else process.env.JWT_SECRET = previousJwtSecret;
     }
 });
 

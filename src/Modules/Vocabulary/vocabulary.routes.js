@@ -23,6 +23,7 @@ router.get('/review', authorize(['user', 'teacher', 'admin']), studyController.l
 router.post('/review/:wordId', authorize(['user', 'teacher', 'admin']), studyController.reviewWord);
 router.get('/review/history', authorize(['user', 'teacher', 'admin']), studyController.listHistory);
 router.get('/admin/summary', authorize(['admin']), controller.adminSummary);
+router.get('/admin/diagnostics/dictionary-upstream', authorize(['admin']), controller.diagnoseDictionaryUpstream);
 router.post('/admin/lookup', authorize(['admin']), controller.lookupWord);
 router.post('/admin/import', authorize(['admin']), controller.bulkImport);
 router.post('/admin/topics', authorize(['admin']), controller.createTopic);

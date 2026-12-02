@@ -1,5 +1,6 @@
 const service = require('./vocabulary.service');
 const generateService = require('./vocabulary.generate.service');
+const diagnosticsService = require('./vocabulary.diagnostics.service');
 
 const ok = (res, data) => res.json({ success: true, data });
 const fail = (res, error) => res.status(error.statusCode || (error.message?.includes('not found') ? 404 : 400)).json({ success: false, message: error.message || 'Vocabulary request failed' });
@@ -30,6 +31,10 @@ exports.translate = wrap(async (req, res) => ok(res, await service.translate(req
 exports.lookupWord = wrap(async (req, res) => ok(res, await service.lookupWord(req.body.word)));
 exports.bulkImport = wrap(async (req, res) => ok(res, await service.bulkImport(req.body.topicId, req.body.words)));
 exports.adminSummary = wrap(async (_req, res) => ok(res, await service.getAdminSummary()));
+exports.diagnoseDictionaryUpstream = wrap(async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    return ok(res, await diagnosticsService.diagnoseDictionaryUpstream());
+});
 exports.listGenerateJobs = wrap(async (req, res) => ok(res, await generateService.listJobs(req.user.userId, req.query.topicId)));
 exports.startVocabularyGenerate = wrap(async (req, res) => ok(res, await generateService.startGenerate(req.user.userId, req.body)));
 exports.runVocabularyGenerateBatch = wrap(async (req, res) => ok(res, await generateService.runNextBatch(req.user.userId, req.params.jobId)));
