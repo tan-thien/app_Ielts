@@ -97,7 +97,12 @@ const getCached = (cache, key) => {
 
 const getCachedDictionaryResult = (cache, key) => {
     const cached = getCached(cache, key);
-    if (cached?.DictionaryProvider === 'DictionaryAPI') return cached;
+    const hasValidSenses = Array.isArray(cached?.Senses)
+        && cached.Senses.some(sense => Boolean(sense?.Meaning?.trim()));
+    const hasConsistentProvider = !cached?.Source?.Provider
+        || cached.Source.Provider === cached.DictionaryProvider;
+    if (['DictionaryAPI', 'WiktApi'].includes(cached?.DictionaryProvider)
+        && hasValidSenses && hasConsistentProvider) return cached;
     if (cached) cache.delete(key);
     return null;
 };
@@ -204,16 +209,12 @@ const normalizeDictionaryWord = word => clean(word, 120)
     .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}' -]+$/gu, '')
     .toLowerCase();
 
-const getPronunciationRegion = audio => {
-    if (!audio) return '';
-    let pathname;
-    try {
-        pathname = new URL(audio).pathname.toLowerCase();
-    } catch {
-        pathname = String(audio).toLowerCase();
-    }
-    const match = pathname.match(/(?:^|[-_])(uk|us)(?:[-_.]|$)/);
-    return match ? match[1].toUpperCase() : '';
+const getPronunciationRegion = tags => {
+    const values = (Array.isArray(tags) ? tags : [tags])
+        .map(tag => cleanDictionaryText(tag, 80).toLowerCase().replace(/[\s_]+/g, '-'));
+    const hasUS = values.some(tag => ['us', 'usa', 'united-states', 'american', 'general-american', 'genam'].includes(tag));
+    const hasUK = values.some(tag => ['uk', 'gb', 'united-kingdom', 'british', 'received-pronunciation', 'rp'].includes(tag));
+    return hasUS === hasUK ? '' : hasUS ? 'US' : 'UK';
 };
 
 const isAllowedAudioUrl = value => {
@@ -365,19 +366,9 @@ const resolveCommonsAudio = async sourceUrl => {
 };
 
 const resolvePronunciationAudio = async pronunciation => {
-    const cacheKey = JSON.stringify([pronunciation.Audio, pronunciation.SourceURL]);
+    const cacheKey = JSON.stringify([pronunciation.Audio, pronunciation.AudioFile, pronunciation.SourceURL]);
     const cached = getCached(pronunciationAudioCache, cacheKey);
-    const applyAccentMatch = result => {
-        const commonsRegion = result.CommonsRegion;
-        const { CommonsRegion, ...resolvedAudio } = result;
-        return {
-            ...resolvedAudio,
-            ...(pronunciation.Region && commonsRegion && pronunciation.Region !== commonsRegion
-                ? { Region: '' }
-                : {})
-        };
-    };
-    if (cached) return applyAccentMatch(cached);
+    if (cached) return { ...cached, AudioLicense: { ...cached.AudioLicense } };
 
     const direct = pronunciation.Audio ? await probeAudioUrl(pronunciation.Audio) : null;
     if (direct) {
@@ -389,7 +380,7 @@ const resolvePronunciationAudio = async pronunciation => {
             AudioAttribution: ''
         };
         setCached(pronunciationAudioCache, cacheKey, result);
-        return applyAccentMatch(result);
+        return result;
     }
 
     let commons = null;
@@ -397,15 +388,15 @@ const resolvePronunciationAudio = async pronunciation => {
         commons = await resolveCommonsAudio(pronunciation.SourceURL);
         if (commons) {
             const result = {
+                ...(pronunciation.AudioFile ? { Audio: commons.url } : {}),
                 ResolvedAudio: commons.url,
                 AudioStatus: 'available',
                 AudioMimeType: commons.mimeType,
                 AudioLicense: commons.license,
-                AudioAttribution: commons.attribution,
-                CommonsRegion: getPronunciationRegion(commons.title)
+                AudioAttribution: commons.attribution
             };
             setCached(pronunciationAudioCache, cacheKey, result);
-            return applyAccentMatch(result);
+            return result;
         }
     } catch {
         // Audio resolution is optional and must not fail the dictionary lookup.
@@ -419,14 +410,17 @@ const resolvePronunciationAudio = async pronunciation => {
         AudioAttribution: ''
     };
     setCached(pronunciationAudioCache, cacheKey, result);
-    return applyAccentMatch(result);
+    return result;
 };
 
 const resolveEntryPronunciations = async groups => mapWithConcurrency(groups, 3, async group => {
-    const pronunciations = await mapWithConcurrency(group.Pronunciations, 3, async pronunciation => ({
-        ...pronunciation,
-        ...await resolvePronunciationAudio(pronunciation)
-    }));
+    const pronunciations = await mapWithConcurrency(group.Pronunciations, 3, async pronunciation => {
+        const { AudioFile, ...publicPronunciation } = pronunciation;
+        return {
+            ...publicPronunciation,
+            ...await resolvePronunciationAudio(pronunciation)
+        };
+    });
     const seenAudio = new Set();
     return {
         ...group,
@@ -451,27 +445,31 @@ const normalizeEntrySenses = entry => (Array.isArray(entry.meanings) ? entry.mea
         if (!meaning || typeof meaning !== 'object' || !Array.isArray(meaning.definitions)) return [];
         return meaning.definitions
             .filter(definition => definition && typeof definition === 'object')
-            .map(definition => ({
-                PartOfSpeech: cleanDictionaryText(meaning.partOfSpeech, 80),
-                Meaning: typeof definition.definition === 'string'
-                    ? cleanDictionaryText(definition.definition, 5000)
-                    : '',
-                Translation: '',
-                Example: cleanDictionaryText(
-                    (typeof definition.example === 'string' ? definition.example : '')
-                        || (typeof definition.examples?.[0]?.text === 'string' ? definition.examples[0].text : ''),
-                    3000
-                ),
-                ExampleTranslation: '',
-                Synonyms: cleanRelatedWords([
-                    ...(Array.isArray(meaning.synonyms) ? meaning.synonyms : []),
-                    ...(Array.isArray(definition.synonyms) ? definition.synonyms : [])
-                ]),
-                Antonyms: cleanRelatedWords([
-                    ...(Array.isArray(meaning.antonyms) ? meaning.antonyms : []),
-                    ...(Array.isArray(definition.antonyms) ? definition.antonyms : [])
-                ])
-            }))
+            .map(definition => {
+                const examples = normalizeWiktExamples([
+                    ...(typeof definition.example === 'string' ? [definition.example] : []),
+                    ...(Array.isArray(definition.examples) ? definition.examples : [])
+                ]);
+                return {
+                    PartOfSpeech: cleanDictionaryText(meaning.partOfSpeech, 80),
+                    Meaning: typeof definition.definition === 'string'
+                        ? cleanDictionaryText(definition.definition, 5000)
+                        : '',
+                    Translation: '',
+                    VietnameseMeaning: '',
+                    Examples: examples,
+                    Example: examples[0] || '',
+                    ExampleTranslation: '',
+                    Synonyms: cleanRelatedWords([
+                        ...(Array.isArray(meaning.synonyms) ? meaning.synonyms : []),
+                        ...(Array.isArray(definition.synonyms) ? definition.synonyms : [])
+                    ]),
+                    Antonyms: cleanRelatedWords([
+                        ...(Array.isArray(meaning.antonyms) ? meaning.antonyms : []),
+                        ...(Array.isArray(definition.antonyms) ? definition.antonyms : [])
+                    ])
+                };
+            })
             .filter(sense => sense.Meaning);
     });
 
@@ -482,7 +480,9 @@ const normalizeEntryPronunciations = entry => {
         return {
             Text: cleanDictionaryText(item?.text, 120),
             Audio: audio,
-            Region: getPronunciationRegion(audio),
+            Region: getPronunciationRegion(
+                Array.isArray(item?.tags) && item.tags.length ? item.tags : item?.region
+            ),
             SourceURL: cleanHttpsUrl(item?.sourceUrl),
             License: {
                 Name: cleanDictionaryText(item?.license?.name, 100),
@@ -545,6 +545,153 @@ const groupDictionaryEntries = entries => {
         groups,
         meanings: groups.flatMap(group => group.Senses),
         phonetic: groups.flatMap(group => group.Pronunciations).find(item => item.Text)?.Text || ''
+    };
+};
+
+const normalizeTextList = value => (Array.isArray(value) ? value : typeof value === 'string' ? [value] : [])
+    .map(item => cleanDictionaryText(item, 1000))
+    .filter(Boolean);
+
+const normalizeWiktExamples = examples => [...new Set(
+    (Array.isArray(examples) ? examples : [])
+        .map(example => typeof example === 'string'
+            ? example
+            : example && typeof example === 'object'
+                ? example.text || example.example || ''
+                : '')
+        .map(example => cleanDictionaryText(example, 1000))
+        .filter(Boolean)
+)];
+
+const normalizeTranslationSense = value => cleanDictionaryText(value, 500)
+    .normalize('NFKC')
+    .toLocaleLowerCase('en')
+    .replace(/[.!?;:]+$/g, '')
+    .replace(/\s+/g, ' ');
+
+const normalizeWiktEntrySenses = entry => {
+    const rawSenses = Array.isArray(entry.senses) ? entry.senses : [];
+    const senses = rawSenses.map(sense => {
+        if (!sense || typeof sense !== 'object' || Array.isArray(sense)) return null;
+        const glosses = normalizeTextList(sense.glosses);
+        const rawGlosses = normalizeTextList(sense.raw_glosses);
+        const meaning = (glosses.length ? glosses : rawGlosses).join('; ');
+        if (!meaning) return null;
+        const examples = normalizeWiktExamples(sense.examples);
+        return {
+            PartOfSpeech: cleanDictionaryText(
+                sense.partOfSpeech || sense.part_of_speech || sense.pos
+                    || entry.partOfSpeech || entry.part_of_speech || entry.pos,
+                80
+            ),
+            Meaning: cleanDictionaryText(meaning, 1000),
+            Translation: '',
+            VietnameseMeaning: '',
+            Examples: examples,
+            Example: examples[0] || '',
+            ExampleTranslation: '',
+            Synonyms: cleanRelatedWords(sense.synonyms),
+            Antonyms: cleanRelatedWords(sense.antonyms),
+            _translationKeys: new Set([...glosses, ...rawGlosses].map(normalizeTranslationSense).filter(Boolean))
+        };
+    }).filter(Boolean);
+
+    const translations = (Array.isArray(entry.translations) ? entry.translations : [])
+        .filter(translation => translation && typeof translation === 'object'
+            && (String(translation.lang_code || translation.code || '').toLowerCase() === 'vi'
+                || String(translation.lang || '').toLowerCase() === 'vietnamese'))
+        .map(translation => ({
+            sense: normalizeTranslationSense(translation.sense),
+            value: cleanDictionaryText(translation.word || translation.translation, 500)
+        }))
+        .filter(translation => translation.sense && translation.value);
+
+    for (const translation of translations) {
+        const matchingSenses = senses.filter(sense => sense._translationKeys.has(translation.sense));
+        if (matchingSenses.length !== 1) continue;
+        const sense = matchingSenses[0];
+        const values = sense.VietnameseMeaning ? sense.VietnameseMeaning.split('; ') : [];
+        if (!values.includes(translation.value)) values.push(translation.value);
+        sense.VietnameseMeaning = values.join('; ');
+    }
+
+    return senses.map(({ _translationKeys, ...sense }) => ({
+        ...sense,
+        Translation: sense.VietnameseMeaning
+    }));
+};
+
+const commonsFilePageUrl = file => {
+    const title = cleanDictionaryText(file, 500).replace(/ /g, '_');
+    return title
+        ? `https://commons.wikimedia.org/wiki/File:${encodeURIComponent(title).replace(/%3A/gi, ':')}`
+        : '';
+};
+
+const normalizeWiktPronunciations = entries => {
+    const seen = new Set();
+    return entries.flatMap(entry => (Array.isArray(entry.sounds) ? entry.sounds : [])
+        .filter(sound => sound && typeof sound === 'object' && !Array.isArray(sound))
+        .map(sound => {
+            const tags = Array.isArray(sound.tags) ? sound.tags : [];
+            const region = getPronunciationRegion(tags);
+            const text = cleanDictionaryText(sound.ipa, 120);
+            const audioFile = cleanDictionaryText(sound.audio, 500);
+            const useAudio = Boolean(audioFile && region);
+            if (!text && !useAudio) return null;
+            const pronunciation = {
+                Text: text,
+                Audio: '',
+                ...(useAudio ? { AudioFile: audioFile } : {}),
+                Region: region,
+                SourceURL: useAudio ? commonsFilePageUrl(audioFile) : '',
+                License: { Name: '', URL: '' }
+            };
+            const key = JSON.stringify([
+                pronunciation.Text,
+                pronunciation.AudioFile || '',
+                pronunciation.Region,
+                pronunciation.SourceURL
+            ]);
+            if (seen.has(key)) return null;
+            seen.add(key);
+            return pronunciation;
+        })
+        .filter(Boolean));
+};
+
+const groupWiktApiEntries = (body, requestedWord) => {
+    if (!body || typeof body !== 'object' || !Array.isArray(body.entries)) return null;
+    const entries = body.entries.filter(entry =>
+        entry && typeof entry === 'object' && !Array.isArray(entry) && Array.isArray(entry.senses)
+    );
+    const senseGroups = entries.map((entry, EntryIndex) => ({
+        EntryIndex,
+        Scope: 'entry',
+        AssociationStatus: 'unavailable',
+        Pronunciations: [],
+        Senses: normalizeWiktEntrySenses(entry),
+        SourceURLs: [],
+        Licenses: []
+    })).filter(group => group.Senses.length);
+    const meanings = senseGroups.flatMap(group => group.Senses);
+    if (!meanings.length) return null;
+
+    const pronunciations = normalizeWiktPronunciations(entries);
+    const groups = [{
+        EntryIndex: -1,
+        Scope: 'word',
+        AssociationStatus: 'unavailable',
+        Pronunciations: pronunciations,
+        Senses: [],
+        SourceURLs: [],
+        Licenses: []
+    }, ...senseGroups];
+    return {
+        entry: { word: cleanDictionaryText(body.word || requestedWord, 120) },
+        groups,
+        meanings,
+        phonetic: pronunciations.find(item => item.Text)?.Text || ''
     };
 };
 
@@ -661,7 +808,6 @@ const lookupWord = async word => {
         return structuredClone(cached);
     }
 
-    let dictionaryFailure = false;
     let dictionaryStatus = 0;
     let dictionaryFailureReason = '';
     let dictionaryErrorStatus = 0;
@@ -684,7 +830,6 @@ const lookupWord = async word => {
             );
             if (!entries.length || !validEntries.length) {
                 dictionaryFailureReason = 'invalid_response_shape';
-                dictionaryFailure = true;
                 dictionaryErrorStatus = 502;
             } else {
                 const grouped = groupDictionaryEntries(validEntries);
@@ -694,49 +839,104 @@ const lookupWord = async word => {
                     dictionaryProvider = 'DictionaryAPI';
                 } else {
                     dictionaryFailureReason = 'no_valid_senses';
-                    dictionaryFailure = true;
                     dictionaryErrorStatus = 502;
                 }
             }
         } else {
             dictionaryFailureReason = `http_${result.status}`;
-            if (result.status !== 404) {
-                dictionaryFailure = true;
-                dictionaryErrorStatus = TRANSIENT_STATUSES.has(result.status) ? 503 : 502;
-            }
+            dictionaryErrorStatus = result.status === 404 ? 404
+                : TRANSIENT_STATUSES.has(result.status) ? 503 : 502;
         }
     } catch (error) {
-        dictionaryFailure = true;
         dictionaryFailureReason = error.code || 'request_error';
         dictionaryErrorStatus = error.statusCode || 503;
+    }
+
+    if (!dictionaryProvider) {
+        const dictionaryReason = dictionaryFailureReason || 'no_valid_senses';
+        logDictionaryLookup('provider_fallback', {
+            word: value,
+            fromProvider: 'DictionaryAPI',
+            toProvider: 'WiktApi',
+            reason: dictionaryReason,
+            httpStatus: dictionaryStatus || null
+        });
+        logDictionaryLookup('provider_called', { word: value, provider: 'WiktApi' });
+        let wiktStatus = 0;
+        let wiktFailureReason = '';
+        let wiktErrorStatus = 0;
+        try {
+            const result = await requestJson(
+                `https://api.wiktapi.dev/v1/en/word/${encodeURIComponent(value)}`,
+                {
+                    diagnostics: { word: value, provider: 'WiktApi' },
+                    timeoutMs: REQUEST_TIMEOUT_MS,
+                    retries: 1
+                }
+            );
+            wiktStatus = result.status;
+            if (result.ok) {
+                const grouped = groupWiktApiEntries(result.body, value);
+                if (grouped?.meanings.length) {
+                    entry = grouped.entry;
+                    pronunciationGroups = grouped.groups;
+                    dictionaryProvider = 'WiktApi';
+                } else {
+                    wiktFailureReason = 'no_valid_senses';
+                    wiktErrorStatus = 502;
+                }
+            } else {
+                wiktFailureReason = `http_${result.status}`;
+                wiktErrorStatus = result.status === 404 ? 404
+                    : TRANSIENT_STATUSES.has(result.status) ? 503 : 502;
+            }
+        } catch (error) {
+            wiktFailureReason = error.code || 'request_error';
+            wiktErrorStatus = error.statusCode || 503;
+        }
+
+        if (!dictionaryProvider) {
+            const bothNotFound = dictionaryFailureReason === 'http_404' && wiktFailureReason === 'http_404';
+            const combinedFailure = `dictionaryapi_${dictionaryReason};wiktapi_${wiktFailureReason || 'request_error'}`;
+            logDictionaryLookup('provider_final', {
+                word: value,
+                provider: null,
+                httpStatus: dictionaryStatus || null,
+                wiktApiHttpStatus: wiktStatus || null,
+                errorCode: combinedFailure
+            });
+            if (bothNotFound) {
+                const notFound = new Error(`No dictionary entry found for “${value}”. Check the spelling or try the base form.`);
+                notFound.statusCode = 404;
+                notFound.code = 'dictionary_entry_not_found';
+                throw notFound;
+            }
+            throw new UpstreamError(
+                'Dictionary providers',
+                combinedFailure,
+                wiktErrorStatus === 404 ? (dictionaryErrorStatus || 502) : (wiktErrorStatus || dictionaryErrorStatus || 502)
+            );
+        }
     }
 
     const meanings = pronunciationGroups.flatMap(group => group.Senses);
     if (!meanings.length) {
         logDictionaryLookup('provider_final', {
             word: value,
-            provider: null,
-            httpStatus: dictionaryStatus,
-            errorCode: dictionaryFailureReason || 'no_valid_senses'
+            provider: dictionaryProvider,
+            httpStatus: dictionaryStatus || null,
+            errorCode: 'no_valid_senses'
         });
-        if (dictionaryFailure) {
-            throw new UpstreamError(
-                'DictionaryAPI',
-                dictionaryFailureReason || 'invalid_response',
-                dictionaryErrorStatus || 502
-            );
-        }
-        const notFound = new Error(`No dictionary entry found for “${value}”. Check the spelling or try the base form.`);
-        notFound.statusCode = 404;
-        notFound.code = 'dictionary_entry_not_found';
-        throw notFound;
+        throw new UpstreamError('Dictionary providers', 'no_valid_senses', 502);
     }
 
     const translationTasks = pronunciationGroups.flatMap((group, groupIndex) =>
         group.Senses.flatMap((sense, senseIndex) => {
             const id = `entry-${groupIndex}-sense-${senseIndex}`;
             return [
-                { id: `${id}-meaning`, groupIndex, senseIndex, field: 'Translation', text: sense.Meaning },
+                ...(!sense.VietnameseMeaning && !sense.Translation
+                    ? [{ id: `${id}-meaning`, groupIndex, senseIndex, field: 'VietnameseMeaning', text: sense.Meaning }]
+                    : []),
                 ...(sense.Example ? [{
                     id: `${id}-example`,
                     groupIndex,
@@ -776,11 +976,15 @@ const lookupWord = async word => {
         ...group,
         Senses: group.Senses.map((sense, senseIndex) => {
             const id = `entry-${groupIndex}-sense-${senseIndex}`;
+            const vietnameseMeaning = sense.VietnameseMeaning
+                || sense.Translation
+                || translationsById.get(`${id}-meaning`)
+                || geminiResult.translations.get(`${id}-meaning`)
+                || '';
             return {
                 ...sense,
-                Translation: translationsById.get(`${id}-meaning`)
-                    || geminiResult.translations.get(`${id}-meaning`)
-                    || '',
+                VietnameseMeaning: vietnameseMeaning,
+                Translation: vietnameseMeaning,
                 ExampleTranslation: sense.Example
                     ? translationsById.get(`${id}-example`)
                         || geminiResult.translations.get(`${id}-example`)
@@ -791,7 +995,7 @@ const lookupWord = async word => {
     }));
     const resolvedGroups = await resolveEntryPronunciations(translatedGroups);
     const senses = resolvedGroups.flatMap(group => group.Senses);
-    const missingMeaningTranslations = senses.some(sense => !sense.Translation);
+    const missingMeaningTranslations = senses.some(sense => !sense.VietnameseMeaning && !sense.Translation);
     const missingExampleTranslations = senses.some(sense => sense.Example && !sense.ExampleTranslation);
     const warnings = [];
     if (missingMeaningTranslations) warnings.push('Some senses are missing Vietnamese translations; review and complete them before publishing.');
@@ -817,10 +1021,12 @@ const lookupWord = async word => {
     logDictionaryLookup('provider_final', {
         word: value,
         provider: dictionaryProvider,
+        dictionaryApiHttpStatus: dictionaryStatus || null,
+        dictionaryApiFailureReason: dictionaryFailureReason || null,
         senseCount: senses.length,
         pronunciationCount: resolvedGroups.reduce((count, group) => count + group.Pronunciations.length, 0)
     });
-    if (dictionaryProvider === 'DictionaryAPI') setCached(lookupCache, value, result);
+    if (['DictionaryAPI', 'WiktApi'].includes(dictionaryProvider)) setCached(lookupCache, value, result);
     return structuredClone(result);
 };
 

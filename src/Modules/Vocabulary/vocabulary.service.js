@@ -38,9 +38,15 @@ const normalizeWord = body => {
     const senses = rawSenses.map(sense => ({
         PartOfSpeech: clean(sense.PartOfSpeech, 80),
         Meaning: clean(sense.Meaning, 1000),
-        Translation: clean(sense.Translation, 1000),
+        Translation: clean(sense.Translation || sense.VietnameseMeaning, 1000),
+        VietnameseMeaning: clean(sense.VietnameseMeaning || sense.Translation, 1000),
+        Examples: [...new Set((Array.isArray(sense.Examples) ? sense.Examples : [sense.Example])
+            .map(example => clean(example, 1000))
+            .filter(Boolean))],
         Example: clean(sense.Example, 1000),
-        ExampleTranslation: clean(sense.ExampleTranslation, 1000)
+        ExampleTranslation: clean(sense.ExampleTranslation, 1000),
+        Synonyms: [...new Set((Array.isArray(sense.Synonyms) ? sense.Synonyms : []).map(value => clean(value, 120)).filter(Boolean))],
+        Antonyms: [...new Set((Array.isArray(sense.Antonyms) ? sense.Antonyms : []).map(value => clean(value, 120)).filter(Boolean))]
     }));
     if (senses.some(sense => !sense.Meaning)) throw new Error('Every sense must include an English definition');
     const firstSense = senses[0];
@@ -56,6 +62,7 @@ const normalizeWord = body => {
         ExampleTranslation: firstSense.ExampleTranslation,
         Senses: senses,
         Pronunciation: clean(body.Pronunciation, 120),
+        ...(Array.isArray(body.PronunciationGroups) ? { PronunciationGroups: body.PronunciationGroups } : {}),
         Level: clean(body.Level, 40),
         IsActive: body.IsActive !== false
     };
@@ -200,6 +207,7 @@ const createWord = async body => {
     existing.TopicID = data.TopicID;
     existing.TopicIDs = topicIds;
     existing.Senses = mergedSenses;
+    if (data.PronunciationGroups) existing.PronunciationGroups = data.PronunciationGroups;
     existing.Meaning = firstSense.Meaning;
     existing.Translation = firstSense.Translation;
     existing.PartOfSpeech = firstSense.PartOfSpeech;

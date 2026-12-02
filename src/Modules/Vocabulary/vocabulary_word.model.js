@@ -15,14 +15,60 @@ const schema = new mongoose.Schema({
         PartOfSpeech: { type: String, trim: true, maxlength: 80, default: '' },
         Meaning: { type: String, trim: true, maxlength: 1000, default: '' },
         Translation: { type: String, trim: true, maxlength: 1000, default: '' },
+        VietnameseMeaning: { type: String, trim: true, maxlength: 1000, default: '' },
+        Examples: [{ type: String, trim: true, maxlength: 1000 }],
         Example: { type: String, trim: true, maxlength: 1000, default: '' },
-        ExampleTranslation: { type: String, trim: true, maxlength: 1000, default: '' }
+        ExampleTranslation: { type: String, trim: true, maxlength: 1000, default: '' },
+        Synonyms: [{ type: String, trim: true, maxlength: 120 }],
+        Antonyms: [{ type: String, trim: true, maxlength: 120 }]
     }],
     Pronunciation: { type: String, trim: true, maxlength: 120, default: '' },
-    IPAUK: { type: String, trim: true, maxlength: 120, default: '' },
-    IPAUS: { type: String, trim: true, maxlength: 120, default: '' },
-    AudioUK: { type: String, trim: true, maxlength: 500, default: '' },
-    AudioUS: { type: String, trim: true, maxlength: 500, default: '' },
+    IPAUK: { type: String, trim: true, maxlength: 120, default: null },
+    IPAUS: { type: String, trim: true, maxlength: 120, default: null },
+    AudioUK: { type: String, trim: true, maxlength: 500, default: null },
+    AudioUS: { type: String, trim: true, maxlength: 500, default: null },
+    PronunciationGroups: {
+        type: [{
+            EntryIndex: { type: Number, required: true },
+            Scope: { type: String, enum: ['word', 'entry'], default: 'entry' },
+            AssociationStatus: { type: String, enum: ['entry', 'unavailable'], default: 'unavailable' },
+            Pronunciations: [{
+                Text: { type: String, trim: true, maxlength: 120, default: '' },
+                Audio: { type: String, trim: true, maxlength: 500, default: '' },
+                ResolvedAudio: { type: String, trim: true, maxlength: 500, default: '' },
+                AudioStatus: { type: String, enum: ['available', 'unavailable'], default: 'unavailable' },
+                AudioMimeType: { type: String, trim: true, maxlength: 100, default: '' },
+                AudioLicense: {
+                    Name: { type: String, trim: true, maxlength: 100, default: '' },
+                    URL: { type: String, trim: true, maxlength: 500, default: '' }
+                },
+                AudioAttribution: { type: String, trim: true, maxlength: 1000, default: '' },
+                Region: { type: String, enum: ['UK', 'US', ''], default: '' },
+                SourceURL: { type: String, trim: true, maxlength: 500, default: '' },
+                License: {
+                    Name: { type: String, trim: true, maxlength: 100, default: '' },
+                    URL: { type: String, trim: true, maxlength: 500, default: '' }
+                }
+            }],
+            Senses: [{
+                PartOfSpeech: { type: String, trim: true, maxlength: 80, default: '' },
+                Meaning: { type: String, trim: true, maxlength: 1000, default: '' },
+                Translation: { type: String, trim: true, maxlength: 1000, default: '' },
+                VietnameseMeaning: { type: String, trim: true, maxlength: 1000, default: '' },
+                Examples: [{ type: String, trim: true, maxlength: 1000 }],
+                Example: { type: String, trim: true, maxlength: 1000, default: '' },
+                ExampleTranslation: { type: String, trim: true, maxlength: 1000, default: '' },
+                Synonyms: [{ type: String, trim: true, maxlength: 120 }],
+                Antonyms: [{ type: String, trim: true, maxlength: 120 }]
+            }],
+            SourceURLs: [{ type: String, trim: true, maxlength: 500 }],
+            Licenses: [{
+                Name: { type: String, trim: true, maxlength: 100, default: '' },
+                URL: { type: String, trim: true, maxlength: 500, default: '' }
+            }]
+        }],
+        default: undefined
+    },
     Level: { type: String, trim: true, maxlength: 40, default: '' },
     Source: {
         Provider: { type: String, trim: true, maxlength: 100, default: '' },

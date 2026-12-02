@@ -55,6 +55,12 @@ const dictionaryEntry = {
     ]
 };
 
+const wiktEntry = (word, senses = [{ glosses: [`WiktApi definition for ${word}.`] }], extra = {}) => ({
+    word,
+    edition: 'en',
+    entries: [{ senses, ...extra }]
+});
+
 test('lookup keeps every dictionary sense and never invents examples', async context => {
     setup(context, async url => {
         if (String(url).includes('dictionaryapi.dev')) return response([dictionaryEntry]);
@@ -84,6 +90,7 @@ test('lookup keeps each result object, pronunciation, sources, and senses associ
             phonetics: [{
                 text: '/kənˈtɛnt/',
                 audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/content-1-uk.mp3',
+                tags: ['UK'],
                 sourceUrl: 'https://commons.wikimedia.org/wiki/File:content-1.ogg',
                 license: { name: 'BY-SA 4.0', url: 'https://creativecommons.org/licenses/by-sa/4.0' }
             }],
@@ -101,11 +108,13 @@ test('lookup keeps each result object, pronunciation, sources, and senses associ
             phonetics: [
                 {
                     text: '/ˈkɒn.tɛnt/',
-                    audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/content-2-uk.mp3'
+                    audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/content-2-uk.mp3',
+                    tags: ['UK']
                 },
                 {
                     text: '/ˈkɑn.tɛnt/',
-                    audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/content-2-us.mp3'
+                    audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/content-2-us.mp3',
+                    tags: ['US']
                 }
             ],
             meanings: [{
@@ -153,8 +162,8 @@ test('dictionary service retains region-specific pronunciation groups', async co
             return response([{
                 word: 'read',
                 phonetics: [
-                    { text: '/riːd/', audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/read-uk.mp3' },
-                    { text: '/rɛd/', audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/read-us.mp3' }
+                    { text: '/riːd/', audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/read-uk.mp3', tags: ['UK'] },
+                    { text: '/rɛd/', audio: 'https://api.dictionaryapi.dev/media/pronunciations/en/read-us.mp3', tags: ['US'] }
                 ],
                 meanings: [{ partOfSpeech: 'verb', definitions: [{ definition: 'To interpret written words.' }] }]
             }]);
@@ -208,11 +217,12 @@ test('DictionaryAPI succeeds without IPA or audio and does not fall back', async
     assert.equal(wiktionaryCalls, 0);
 });
 
-test('DictionaryAPI HTTP failures return classified errors without another provider', async context => {
+test('DictionaryAPI HTTP failures fall back to WiktApi, with no retry for 403', async context => {
     const attempts = new Map();
-    let wiktionaryCalls = 0;
+    let wiktApiCalls = 0;
     const statuses = {
         missingword: 404,
+        forbiddenword: 403,
         limitedword: 429,
         servererror: 500,
         unavailableword: 503
@@ -225,32 +235,33 @@ test('DictionaryAPI HTTP failures return classified errors without another provi
             attempts.set(word, count);
             return response({}, statuses[word]);
         }
-        if (requestUrl.hostname === 'en.wiktionary.org') {
-            wiktionaryCalls += 1;
-            throw new Error('Wiktionary must never be requested');
+        if (requestUrl.hostname === 'api.wiktapi.dev') {
+            wiktApiCalls += 1;
+            const word = decodeURIComponent(requestUrl.pathname.split('/').pop());
+            return response(wiktEntry(word));
+        }
+        if (requestUrl.hostname === 'api.mymemory.translated.net') {
+            return response({ responseStatus: 200, responseData: { translatedText: 'bản dịch' } });
         }
         throw new Error(`Unexpected upstream request: ${url}`);
     });
 
     for (const [word, status] of Object.entries(statuses)) {
-        await assert.rejects(lookup.lookupWord(word), error => {
-            if (status === 404) {
-                return error.statusCode === 404 && error.code === 'dictionary_entry_not_found';
-            }
-            return error.statusCode === 503 && error.code === `http_${status}`;
-        });
+        const result = await lookup.lookupWord(word);
+        assert.equal(result.DictionaryProvider, 'WiktApi');
+        assert.equal(result.Meaning, `WiktApi definition for ${word}.`);
     }
     assert.equal(attempts.get('missingword'), 1);
+    assert.equal(attempts.get('forbiddenword'), 1);
     assert.equal(attempts.get('limitedword'), 2);
     assert.equal(attempts.get('servererror'), 2);
     assert.equal(attempts.get('unavailableword'), 2);
-    assert.equal(wiktionaryCalls, 0);
+    assert.equal(wiktApiCalls, 5);
 });
 
-test('invalid JSON, malformed shape, and empty senses fail without another provider', async context => {
+test('invalid JSON, malformed shape, and empty senses fall back to WiktApi', async context => {
     let dictionaryCalls = 0;
-    let wiktionaryCalls = 0;
-    let translationCalls = 0;
+    let wiktApiCalls = 0;
     setup(context, async url => {
         const requestUrl = new URL(String(url));
         if (requestUrl.hostname === 'api.dictionaryapi.dev') {
@@ -282,42 +293,34 @@ test('invalid JSON, malformed shape, and empty senses fail without another provi
                 ]
             }]);
         }
-        if (requestUrl.hostname === 'en.wiktionary.org') {
-            wiktionaryCalls += 1;
-            throw new Error('Wiktionary must never be requested');
+        if (requestUrl.hostname === 'api.wiktapi.dev') {
+            wiktApiCalls += 1;
+            const word = decodeURIComponent(requestUrl.pathname.split('/').pop());
+            return response(wiktEntry(word));
         }
         if (requestUrl.hostname === 'api.mymemory.translated.net') {
-            translationCalls += 1;
-            throw new Error('Translations must not run after invalid dictionary data');
+            return response({ responseStatus: 200, responseData: { translatedText: 'bản dịch' } });
         }
         throw new Error(`Unexpected upstream request: ${url}`);
     });
 
-    await assert.rejects(lookup.lookupWord('invalidjson'), error =>
-        error.statusCode === 502 && error.code === 'invalid_json'
-    );
-    await assert.rejects(lookup.lookupWord('emptymeaning'), error =>
-        error.statusCode === 502 && error.code === 'no_valid_senses'
-    );
-    await assert.rejects(lookup.lookupWord('invalidshape'), error =>
-        error.statusCode === 502 && error.code === 'invalid_response_shape'
-    );
-    await assert.rejects(lookup.lookupWord('invalidentry'), error =>
-        error.statusCode === 502 && error.code === 'invalid_response_shape'
-    );
+    for (const word of ['invalidjson', 'emptymeaning', 'invalidshape', 'invalidentry']) {
+        const result = await lookup.lookupWord(word);
+        assert.equal(result.DictionaryProvider, 'WiktApi');
+        assert.equal(result.Meaning, `WiktApi definition for ${word}.`);
+    }
     assert.equal(dictionaryCalls, 5);
-    assert.equal(wiktionaryCalls, 0);
-    assert.equal(translationCalls, 0);
+    assert.equal(wiktApiCalls, 4);
 });
 
-test('DictionaryAPI failures are not cached and valid DictionaryAPI results are cached', async context => {
+test('failed lookups are not cached and a later DictionaryAPI result is cached', async context => {
     let dictionaryCalls = 0;
-    let wiktionaryCalls = 0;
+    let wiktApiCalls = 0;
     setup(context, async url => {
         const requestUrl = new URL(String(url));
         if (requestUrl.hostname === 'api.dictionaryapi.dev') {
             dictionaryCalls += 1;
-            if (dictionaryCalls === 1) return response({}, 404);
+            if (dictionaryCalls <= 2) return response({}, 503);
             return response([{
                 word: 'recoverword',
                 meanings: [{
@@ -326,9 +329,9 @@ test('DictionaryAPI failures are not cached and valid DictionaryAPI results are 
                 }]
             }]);
         }
-        if (requestUrl.hostname === 'en.wiktionary.org') {
-            wiktionaryCalls += 1;
-            throw new Error('Wiktionary must never be requested');
+        if (requestUrl.hostname === 'api.wiktapi.dev') {
+            wiktApiCalls += 1;
+            return response({}, 503);
         }
         if (requestUrl.hostname === 'api.mymemory.translated.net') {
             return response({ responseStatus: 200, responseData: { translatedText: 'bản dịch' } });
@@ -337,15 +340,16 @@ test('DictionaryAPI failures are not cached and valid DictionaryAPI results are 
     });
 
     await assert.rejects(lookup.lookupWord('recoverword'), error =>
-        error.statusCode === 404 && error.code === 'dictionary_entry_not_found'
+        error.statusCode === 503
+            && error.code === 'dictionaryapi_http_503;wiktapi_http_503'
     );
     const second = await lookup.lookupWord('recoverword');
     const third = await lookup.lookupWord('recoverword');
     assert.equal(second.DictionaryProvider, 'DictionaryAPI');
     assert.equal(second.Meaning, 'Recovered DictionaryAPI definition.');
     assert.equal(third.DictionaryProvider, 'DictionaryAPI');
-    assert.equal(dictionaryCalls, 2);
-    assert.equal(wiktionaryCalls, 0);
+    assert.equal(dictionaryCalls, 3);
+    assert.equal(wiktApiCalls, 2);
 });
 
 test('lookup cache keeps the selected primary provider and returns its cached result', async context => {
@@ -374,6 +378,217 @@ test('lookup cache keeps the selected primary provider and returns its cached re
     assert.equal(second.DictionaryProvider, 'DictionaryAPI');
     assert.equal(second.Meaning, 'DictionaryAPI cached definition.');
     assert.equal(dictionaryCalls, 1);
+});
+
+test('WiktApi fallback preserves senses and examples, matches Vietnamese translations exactly, and trusts tags only', async context => {
+    let dictionaryCalls = 0;
+    let wiktApiCalls = 0;
+    const commonsCalls = [];
+    const translationCalls = [];
+    setup(context, async url => {
+        const requestUrl = new URL(String(url));
+        if (requestUrl.hostname === 'api.dictionaryapi.dev') {
+            dictionaryCalls += 1;
+            return response({}, 403);
+        }
+        if (requestUrl.hostname === 'api.wiktapi.dev') {
+            wiktApiCalls += 1;
+            return response({
+                word: 'fallbackword',
+                edition: 'en',
+                entries: [
+                    {
+                        senses: [
+                            { glosses: ['to construct'], raw_glosses: ['to construct'], examples: [{ text: 'They construct a bridge.' }] },
+                            { glosses: ['to create something'] }
+                        ],
+                        sounds: [
+                            { ipa: '/kənˈstrʌkt/', tags: ['US'] },
+                            { audio: 'En-uk-fallbackword.ogg', tags: ['US'] },
+                            { audio: 'En-us-tagged-uk.ogg', tags: ['UK'] },
+                            { ipa: '/ˈfallback/', tags: [] },
+                            { audio: 'En-us-untagged.ogg', tags: [] }
+                        ],
+                        translations: [
+                            { lang: 'Vietnamese', lang_code: 'vi', sense: 'to construct', word: 'xây dựng' },
+                            { lang: 'Vietnamese', lang_code: 'vi', sense: 'unmatched sense', word: 'không được gán' }
+                        ]
+                    },
+                    {
+                        senses: [{ raw_glosses: ['a constructed object'], examples: ['The object was constructed last year.'] }],
+                        sounds: [{ ipa: '/kənˈstrʌkt/', tags: ['US'] }]
+                    }
+                ]
+            });
+        }
+        if (requestUrl.hostname === 'commons.wikimedia.org') {
+            const title = requestUrl.searchParams.get('titles');
+            commonsCalls.push(title);
+            const isTaggedUK = title === 'File:En-us-tagged-uk.ogg';
+            return response({
+                query: {
+                    pages: {
+                        [isTaggedUK ? 102 : 101]: {
+                            pageid: isTaggedUK ? 102 : 101,
+                            title: isTaggedUK ? 'File:En-us-tagged-uk.ogg' : 'File:En-uk-fallbackword.ogg',
+                            imageinfo: [{
+                                url: isTaggedUK
+                                    ? 'https://upload.wikimedia.org/wikipedia/commons/f/f2/En-us-tagged-uk.ogg'
+                                    : 'https://upload.wikimedia.org/wikipedia/commons/f/f1/En-uk-fallbackword.ogg',
+                                mime: 'application/ogg',
+                                mediatype: 'AUDIO',
+                                extmetadata: {
+                                    LicenseShortName: { value: 'CC BY 4.0' },
+                                    LicenseUrl: { value: 'https://creativecommons.org/licenses/by/4.0/' },
+                                    Artist: { value: 'Audio contributor' },
+                                    AttributionRequired: { value: 'true' }
+                                }
+                            }]
+                        }
+                    }
+                }
+            });
+        }
+        if (requestUrl.hostname === 'api.mymemory.translated.net') {
+            const source = requestUrl.searchParams.get('q');
+            translationCalls.push(source);
+            return response({ responseStatus: 200, responseData: { translatedText: `dịch ${source}` } });
+        }
+        throw new Error(`Unexpected upstream request: ${url}`);
+    });
+
+    const result = await dictionaryService.lookupWord('fallbackword');
+    assert.equal(dictionaryCalls, 1);
+    assert.equal(wiktApiCalls, 1);
+    assert.equal(result.DictionaryProvider, 'WiktApi');
+    assert.equal(result.Source.Provider, 'WiktApi');
+    assert.equal(result.Source.URL, 'https://api.wiktapi.dev/v1/en/word/fallbackword');
+    assert.equal(result.Senses.length, 3);
+    assert.deepEqual(result.Senses.map(sense => sense.PartOfSpeech), ['', '', '']);
+    assert.deepEqual(result.Senses.map(sense => sense.Meaning), [
+        'to construct',
+        'to create something',
+        'a constructed object'
+    ]);
+    assert.equal(result.Senses[0].VietnameseMeaning, 'xây dựng');
+    assert.equal(result.Senses[0].Translation, 'xây dựng');
+    assert.equal(result.Senses[1].VietnameseMeaning, 'dịch to create something');
+    assert.equal(result.Senses[2].Examples[0], 'The object was constructed last year.');
+    assert.equal(result.Senses[0].Examples[0], 'They construct a bridge.');
+    assert.equal(result.PronunciationGroups[0].Scope, 'word');
+    assert.equal(result.PronunciationGroups[0].AssociationStatus, 'unavailable');
+    assert.deepEqual(result.PronunciationGroups[0].Pronunciations.map(item => item.Region), ['US', 'US', 'UK', '']);
+    assert.equal(result.PronunciationGroups[0].Pronunciations[0].Text, '/kənˈstrʌkt/');
+    assert.equal(result.PronunciationGroups[0].Pronunciations[1].ResolvedAudio,
+        'https://upload.wikimedia.org/wikipedia/commons/f/f1/En-uk-fallbackword.ogg');
+    assert.equal(result.PronunciationGroups[0].Pronunciations[1].AudioLicense.Name, 'CC BY 4.0');
+    assert.equal(result.PronunciationGroups[0].Pronunciations[1].AudioAttribution, 'Audio contributor');
+    assert.equal(result.PronunciationGroups[0].Pronunciations[2].ResolvedAudio,
+        'https://upload.wikimedia.org/wikipedia/commons/f/f2/En-us-tagged-uk.ogg');
+    assert.equal(result.IPAUS, '/kənˈstrʌkt/');
+    assert.equal(result.IPAUK, null);
+    assert.equal(result.AudioUS, 'https://upload.wikimedia.org/wikipedia/commons/f/f1/En-uk-fallbackword.ogg');
+    assert.equal(result.AudioUK, 'https://upload.wikimedia.org/wikipedia/commons/f/f2/En-us-tagged-uk.ogg');
+    assert.equal(commonsCalls.length, 2);
+    assert.ok(commonsCalls.includes('File:En-uk-fallbackword.ogg'));
+    assert.ok(commonsCalls.includes('File:En-us-tagged-uk.ogg'));
+    assert.equal(translationCalls.includes('to construct'), false);
+    assert.equal(translationCalls.includes('unmatched sense'), false);
+    assert.ok(translationCalls.includes('to create something'));
+});
+
+test('WiktApi may omit POS and pronunciation while valid meanings still succeed', async context => {
+    setup(context, async url => {
+        const requestUrl = new URL(String(url));
+        if (requestUrl.hostname === 'api.dictionaryapi.dev') return response([], 404);
+        if (requestUrl.hostname === 'api.wiktapi.dev') {
+            return response(wiktEntry('no-pos-or-sound', [{
+                glosses: ['A meaning without POS, IPA, or audio.']
+            }]));
+        }
+        if (requestUrl.hostname === 'api.mymemory.translated.net') {
+            return response({ responseStatus: 404, responseData: { translatedText: '' } });
+        }
+        throw new Error(`Unexpected upstream request: ${url}`);
+    });
+
+    const result = await dictionaryService.lookupWord('no-pos-or-sound');
+    assert.equal(result.DictionaryProvider, 'WiktApi');
+    assert.equal(result.Senses.length, 1);
+    assert.equal(result.Senses[0].PartOfSpeech, '');
+    assert.equal(result.Senses[0].VietnameseMeaning, '');
+    assert.equal(result.PronunciationGroups.length, 2);
+    assert.equal(result.PronunciationGroups[0].Pronunciations.length, 0);
+    assert.equal(result.IPAUS, null);
+    assert.equal(result.IPAUK, null);
+    assert.equal(result.AudioUS, null);
+    assert.equal(result.AudioUK, null);
+    assert.ok(result.warnings.some(warning => warning.includes('missing Vietnamese translations')));
+});
+
+test('WiktApi fallback result is cached with its provider and not mixed with DictionaryAPI', async context => {
+    let dictionaryCalls = 0;
+    let wiktApiCalls = 0;
+    setup(context, async url => {
+        const requestUrl = new URL(String(url));
+        if (requestUrl.hostname === 'api.dictionaryapi.dev') {
+            dictionaryCalls += 1;
+            return response({}, 404);
+        }
+        if (requestUrl.hostname === 'api.wiktapi.dev') {
+            wiktApiCalls += 1;
+            return response(wiktEntry('cachedfallback'));
+        }
+        if (requestUrl.hostname === 'api.mymemory.translated.net') {
+            return response({ responseStatus: 200, responseData: { translatedText: 'bản dịch' } });
+        }
+        throw new Error(`Unexpected upstream request: ${url}`);
+    });
+
+    const first = await lookup.lookupWord('cachedfallback');
+    const second = await lookup.lookupWord('cachedfallback');
+    assert.equal(first.DictionaryProvider, 'WiktApi');
+    assert.equal(second.DictionaryProvider, 'WiktApi');
+    assert.equal(second.Meaning, 'WiktApi definition for cachedfallback.');
+    assert.equal(dictionaryCalls, 1);
+    assert.equal(wiktApiCalls, 1);
+});
+
+test('both providers failing returns a controlled error retaining both internal reasons', async context => {
+    let dictionaryCalls = 0;
+    let wiktApiCalls = 0;
+    setup(context, async url => {
+        const requestUrl = new URL(String(url));
+        if (requestUrl.hostname === 'api.dictionaryapi.dev') {
+            dictionaryCalls += 1;
+            return response({}, 403);
+        }
+        if (requestUrl.hostname === 'api.wiktapi.dev') {
+            wiktApiCalls += 1;
+            return response({}, 503);
+        }
+        throw new Error(`Unexpected upstream request: ${url}`);
+    });
+
+    await assert.rejects(lookup.lookupWord('bothdown'), error =>
+        error.statusCode === 503
+            && error.code === 'dictionaryapi_http_403;wiktapi_http_503'
+    );
+    assert.equal(dictionaryCalls, 1);
+    assert.equal(wiktApiCalls, 2);
+});
+
+test('a not-found response from both providers remains a not-found error', async context => {
+    setup(context, async url => {
+        const requestUrl = new URL(String(url));
+        if (requestUrl.hostname === 'api.dictionaryapi.dev') return response({}, 404);
+        if (requestUrl.hostname === 'api.wiktapi.dev') return response({}, 404);
+        throw new Error(`Unexpected upstream request: ${url}`);
+    });
+
+    await assert.rejects(lookup.lookupWord('notaword'), error =>
+        error.statusCode === 404 && error.code === 'dictionary_entry_not_found'
+    );
 });
 
 test('lookup cache deletes stale entries from a non-DictionaryAPI provider', () => {
@@ -468,8 +683,8 @@ test('present keeps multiple IPA audio resolutions attached to their own pronunc
             return response([{
                 word: 'present',
                 phonetics: [
-                    { text: '/ˈprez.ənt/', audio: audioUK },
-                    { text: '/prɪˈzent/', audio: audioUS, sourceUrl: 'https://commons.wikimedia.org/wiki/File:En-us-present.ogg' }
+                    { text: '/ˈprez.ənt/', audio: audioUK, tags: ['UK'] },
+                    { text: '/prɪˈzent/', audio: audioUS, tags: ['US'], sourceUrl: 'https://commons.wikimedia.org/wiki/File:En-us-present.ogg' }
                 ],
                 meanings: [{ partOfSpeech: 'noun', definitions: [{ definition: 'A gift.' }] }]
             }]);
@@ -645,9 +860,9 @@ test('entry grouping does not truncate long meaning lists or infer absent pronun
     assert.deepEqual(group.Senses.map(sense => sense.Meaning), definitions.map(item => item.definition));
 });
 
-test('DictionaryAPI timeout returns a temporary error without contacting another provider', async context => {
+test('DictionaryAPI timeout falls back to WiktApi after bounded retries', async context => {
     let dictionaryAttempts = 0;
-    let wiktionaryCalls = 0;
+    let wiktApiCalls = 0;
     setup(context, async url => {
         const requestUrl = new URL(String(url));
         if (requestUrl.hostname === 'api.dictionaryapi.dev') {
@@ -656,18 +871,20 @@ test('DictionaryAPI timeout returns a temporary error without contacting another
             timeout.name = 'AbortError';
             throw timeout;
         }
-        if (requestUrl.hostname === 'en.wiktionary.org') {
-            wiktionaryCalls += 1;
-            throw new Error('Wiktionary must never be requested');
+        if (requestUrl.hostname === 'api.wiktapi.dev') {
+            wiktApiCalls += 1;
+            return response(wiktEntry('timeoutword'));
+        }
+        if (requestUrl.hostname === 'api.mymemory.translated.net') {
+            return response({ responseStatus: 200, responseData: { translatedText: 'bản dịch' } });
         }
         throw new Error('Unexpected upstream request');
     });
 
-    await assert.rejects(lookup.lookupWord('timeoutword'), error =>
-        error.statusCode === 503 && error.code === 'timeout'
-    );
+    const result = await lookup.lookupWord('timeoutword');
+    assert.equal(result.DictionaryProvider, 'WiktApi');
     assert.equal(dictionaryAttempts, 2);
-    assert.equal(wiktionaryCalls, 0);
+    assert.equal(wiktApiCalls, 1);
 });
 
 test('a missing sense translation stays blank instead of reusing the word translation', async context => {
@@ -733,27 +950,29 @@ test('Gemini translation fallback accepts only returned sense identifiers', asyn
     assert.ok(result.warnings.some(warning => warning.includes('missing Vietnamese translations')));
 });
 
-test('DictionaryAPI network errors return a temporary error without contacting another provider', async context => {
+test('DictionaryAPI network errors fall back to WiktApi', async context => {
     let dictionaryAttempts = 0;
-    let wiktionaryCalls = 0;
+    let wiktApiCalls = 0;
     setup(context, async url => {
         const requestUrl = new URL(String(url));
         if (requestUrl.hostname === 'api.dictionaryapi.dev') {
             dictionaryAttempts += 1;
             throw new Error('simulated network failure');
         }
-        if (requestUrl.hostname === 'en.wiktionary.org') {
-            wiktionaryCalls += 1;
-            throw new Error('Wiktionary must never be requested');
+        if (requestUrl.hostname === 'api.wiktapi.dev') {
+            wiktApiCalls += 1;
+            return response(wiktEntry('unknownword'));
+        }
+        if (requestUrl.hostname === 'api.mymemory.translated.net') {
+            return response({ responseStatus: 200, responseData: { translatedText: 'bản dịch' } });
         }
         throw new Error(`Unexpected upstream request: ${url}`);
     });
 
-    await assert.rejects(lookup.lookupWord('unknownword'), error =>
-        error.statusCode === 503 && error.code === 'network_error'
-    );
+    const result = await lookup.lookupWord('unknownword');
+    assert.equal(result.DictionaryProvider, 'WiktApi');
     assert.equal(dictionaryAttempts, 2);
-    assert.equal(wiktionaryCalls, 0);
+    assert.equal(wiktApiCalls, 1);
 });
 
 test('transient dictionary errors receive one bounded retry', async context => {
